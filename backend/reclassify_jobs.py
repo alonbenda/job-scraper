@@ -67,7 +67,7 @@ def main():
     if not db.is_configured():
         raise SystemExit("Supabase isn't configured (SUPABASE_URL / SUPABASE_KEY) — nothing to reclassify.")
 
-    config = js.load_config()
+    config = js.apply_db_keywords(js.load_config())
     exclude_keywords = config.get("exclude_keywords", [])
     sites_by_name = {s["name"]: s for s in db.get_all_sites()}
 

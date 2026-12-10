@@ -7,14 +7,16 @@ Usage:
     python dashboard.py
 """
 
+from pathlib import Path
 import webbrowser
 from threading import Timer
 
 from flask import Flask, jsonify, render_template, request
 
 import db
+import job_scraper as js
 
-app = Flask(__name__)
+app = Flask(__name__, template_folder=str(Path(__file__).resolve().parent.parent / "frontend" / "templates"))
 
 HOST = "127.0.0.1"
 PORT = 5057
@@ -59,6 +61,34 @@ def api_dismiss():
         return jsonify({"ok": False}), 400
     ok = db.dismiss_job(job_id)
     return jsonify({"ok": ok}), (200 if ok else 500)
+
+
+@app.route("/api/keywords")
+def api_keywords():
+    """Current filter keywords. An empty table is seeded once from config.json."""
+    kws = db.get_keywords()
+    if kws is None:
+        return jsonify({"ok": False, "error": "keywords table not reachable — see db.py for the CREATE TABLE statement"}), 500
+    if not any(kws.values()):
+        cfg = js.load_config()
+        defaults = {kind: cfg.get(key, []) for kind, key in js._KEYWORD_CONFIG_KEYS.items()}
+        if db.seed_keywords(defaults):
+            kws = db.get_keywords() or kws
+    return jsonify({"ok": True, "keywords": kws})
+
+
+@app.route("/api/keywords", methods=["POST"])
+def api_add_keyword():
+    body = request.get_json(silent=True) or {}
+    ok = db.add_keyword(body.get("kind", ""), body.get("keyword", ""))
+    return jsonify({"ok": ok}), (200 if ok else 400)
+
+
+@app.route("/api/keywords", methods=["DELETE"])
+def api_delete_keyword():
+    body = request.get_json(silent=True) or {}
+    ok = db.delete_keyword(body.get("kind", ""), body.get("keyword", ""))
+    return jsonify({"ok": ok}), (200 if ok else 400)
 
 
 if __name__ == "__main__":

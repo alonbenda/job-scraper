@@ -30,7 +30,7 @@ jobs:
 
       - name: Run tests
         run: |
-          python -m pytest tests.py -v
+          python -m pytest tests/tests.py -v
 
   # CD: Run the scraper (only on schedule or manual trigger)
   scrape:
@@ -67,4 +67,4 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
         run: |
-          python job_scraper.py
+          python backend/job_scraper.py

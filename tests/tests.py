@@ -6,7 +6,7 @@ Run with: python -m pytest tests.py -v
 import sys
 import os
 
-sys.path.insert(0, os.path.dirname(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "backend"))
 
 import db
 import job_store
@@ -1430,3 +1430,47 @@ def test_salesforce_description_falls_back_to_selenium(monkeypatch):
     assert job_scraper.fetch_job_description({"link": link, "title": "x"}, {}) == "8+ years of experience"
     other = job_scraper.fetch_job_description({"link": "https://example.com/job/1", "title": "x"}, {})
     assert other == "" and len(seen) == 1  # other hosts never launch a browser
+
+
+# ---------------------------------------------------------------------------
+# Dashboard-managed keywords (db.keywords overlay onto config.json)
+# ---------------------------------------------------------------------------
+
+import job_scraper as _js
+
+
+def _cfg():
+    return {"role_keywords": ["intern"], "field_keywords": ["software"],
+            "exclude_keywords": ["senior"], "location_filter": ["israel"]}
+
+
+def test_apply_db_keywords_overlays_when_table_populated(monkeypatch):
+    monkeypatch.setattr(_js.db, "is_configured", lambda: True)
+    monkeypatch.setattr(_js.db, "get_keywords", lambda: {
+        "role": ["student"], "field": ["data"], "exclude": [], "location": ["haifa"]})
+    cfg = _js.apply_db_keywords(_cfg())
+    assert cfg["role_keywords"] == ["student"]
+    assert cfg["exclude_keywords"] == []  # deliberately emptied kind stays empty
+    assert cfg["location_filter"] == ["haifa"]
+
+
+def test_apply_db_keywords_falls_back_to_config(monkeypatch):
+    monkeypatch.setattr(_js.db, "is_configured", lambda: True)
+    for result in (None, {"role": [], "field": [], "exclude": [], "location": []}):
+        monkeypatch.setattr(_js.db, "get_keywords", lambda r=result: r)
+        assert _js.apply_db_keywords(_cfg()) == _cfg()
+    monkeypatch.setattr(_js.db, "is_configured", lambda: False)
+    assert _js.apply_db_keywords(_cfg()) == _cfg()
+
+
+def test_keywords_api_seeds_empty_table(monkeypatch):
+    import dashboard
+    state = {"rows": {"role": [], "field": [], "exclude": [], "location": []}}
+    monkeypatch.setattr(dashboard.db, "get_keywords", lambda: state["rows"])
+    def seed(defaults):
+        state["rows"] = {k: list(v) for k, v in defaults.items()}
+        return True
+    monkeypatch.setattr(dashboard.db, "seed_keywords", seed)
+    monkeypatch.setattr(dashboard.js, "load_config", _cfg)
+    data = dashboard.app.test_client().get("/api/keywords").get_json()
+    assert data["ok"] and data["keywords"]["role"] == ["intern"]

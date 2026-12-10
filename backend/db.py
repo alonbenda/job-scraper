@@ -477,3 +477,102 @@ def mark_job_clicked(job_id: str):
         )
     except Exception:
         pass  # Non-critical, don't crash the dashboard
+
+
+# ---------------------------------------------------------------------------
+# Filter keywords (editable from the dashboard)
+#
+# Table (run once in the Supabase SQL editor):
+#   create table keywords (
+#     id bigserial primary key,
+#     kind text not null check (kind in ('role','field','exclude','location')),
+#     keyword text not null,
+#     unique (kind, keyword)
+#   );
+# ---------------------------------------------------------------------------
+
+KEYWORD_KINDS = ("role", "field", "exclude", "location")
+
+
+def get_keywords() -> dict | None:
+    """
+    Fetch all filter keywords as {kind: [keyword, ...]}. Returns None when the
+    table is unreachable/missing (callers then fall back to config.json) and an
+    all-empty dict when the table exists but has no rows yet.
+    """
+    try:
+        resp = requests.get(
+            f"{SUPABASE_URL}/rest/v1/keywords",
+            headers=_headers(),
+            params={"select": "kind,keyword", "order": "id.asc", "limit": "5000"},
+            timeout=30,
+        )
+        resp.raise_for_status()
+        out = {k: [] for k in KEYWORD_KINDS}
+        for row in resp.json():
+            if row.get("kind") in out:
+                out[row["kind"]].append(row["keyword"])
+        return out
+    except Exception as e:
+        logger.error(f"DB: Failed to fetch keywords: {e}")
+        return None
+
+
+def add_keyword(kind: str, keyword: str) -> bool:
+    """Add a keyword (idempotent — an existing (kind, keyword) is left alone)."""
+    if kind not in KEYWORD_KINDS or not keyword.strip():
+        return False
+    try:
+        resp = requests.post(
+            f"{SUPABASE_URL}/rest/v1/keywords",
+            headers=_headers(prefer="resolution=ignore-duplicates"),
+            params={"on_conflict": "kind,keyword"},
+            json={"kind": kind, "keyword": keyword.strip().lower()},
+            timeout=30,
+        )
+        resp.raise_for_status()
+        return True
+    except Exception as e:
+        logger.error(f"DB: Failed to add keyword {kind}/{keyword}: {e}")
+        return False
+
+
+def delete_keyword(kind: str, keyword: str) -> bool:
+    """Delete one keyword."""
+    if kind not in KEYWORD_KINDS:
+        return False
+    try:
+        resp = requests.delete(
+            f"{SUPABASE_URL}/rest/v1/keywords",
+            headers=_headers(),
+            params={"kind": f"eq.{kind}", "keyword": f"eq.{keyword.strip().lower()}"},
+            timeout=30,
+        )
+        resp.raise_for_status()
+        return True
+    except Exception as e:
+        logger.error(f"DB: Failed to delete keyword {kind}/{keyword}: {e}")
+        return False
+
+
+def seed_keywords(defaults: dict) -> bool:
+    """Bulk-insert {kind: [keywords]} (used once to import config.json's lists)."""
+    rows = [
+        {"kind": k, "keyword": kw.strip().lower()}
+        for k in KEYWORD_KINDS for kw in defaults.get(k, []) if kw.strip()
+    ]
+    if not rows:
+        return True
+    try:
+        resp = requests.post(
+            f"{SUPABASE_URL}/rest/v1/keywords",
+            headers=_headers(prefer="resolution=ignore-duplicates"),
+            params={"on_conflict": "kind,keyword"},
+            json=rows,
+            timeout=60,
+        )
+        resp.raise_for_status()
+        return True
+    except Exception as e:
+        logger.error(f"DB: Failed to seed keywords: {e}")
+        return False

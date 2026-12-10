@@ -58,6 +58,18 @@
   .drop-row .since { color: var(--muted); font-size: 12px; }
   .drop-row a { color: #2563eb; text-decoration: none; font-size: 12px; }
 
+  .kw-card summary { cursor: pointer; font-weight: 600; font-size: 15px; }
+  .kw-group { margin-top: 12px; }
+  .kw-group h3 { margin: 0 0 2px; font-size: 13px; }
+  .kw-group .hint { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .kw-chip { display: inline-flex; align-items: center; background: #f1f5f9; border-radius: 12px; padding: 2px 4px 2px 10px; margin: 2px; font-size: 12px; }
+  .kw-chip button { background: none; border: none; color: #9ca3af; cursor: pointer; font-size: 13px; padding: 0 4px; }
+  .kw-chip button:hover { color: #dc2626; }
+  .kw-add { display: inline-flex; gap: 4px; margin-top: 6px; }
+  .kw-add input { padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; font-size: 12px; }
+  .kw-add button { padding: 5px 10px; border: 1px solid var(--border); border-radius: 6px; background: #f8fafc; cursor: pointer; font-size: 12px; }
+  .kw-note { font-size: 12px; color: var(--muted); margin-top: 10px; }
+
   .filters { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
   .filters input, .filters select {
     padding: 7px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px;
@@ -106,37 +118,11 @@
     }
     tbody td[data-label="Title"] { font-size: 15px; font-weight: 600; }
   }
-
-  #loginScreen {
-    max-width: 360px; margin: 80px auto; text-align: center;
-  }
-  #loginScreen h1 { font-size: 20px; margin-bottom: 20px; }
-  #loginScreen input {
-    width: 100%; padding: 10px 12px; margin-bottom: 10px; border: 1px solid var(--border);
-    border-radius: 6px; font-size: 14px;
-  }
-  #loginScreen button {
-    width: 100%; padding: 10px; background: #2563eb; color: white; border: none;
-    border-radius: 6px; font-size: 14px; cursor: pointer;
-  }
-  #loginScreen button:hover { background: #1d4ed8; }
-  #loginError { color: #991b1b; font-size: 13px; margin-top: 10px; min-height: 18px; }
-  #dashboard { display: none; }
 </style>
 </head>
 <body>
 
-<div id="loginScreen" class="card">
-  <h1>🔍 Job Scraper Dashboard</h1>
-  <form id="loginForm">
-    <input type="email" id="loginEmail" placeholder="Email" required autocomplete="username">
-    <input type="password" id="loginPassword" placeholder="Password" required autocomplete="current-password">
-    <button type="submit">Log in</button>
-    <div id="loginError"></div>
-  </form>
-</div>
-
-<div class="wrap" id="dashboard">
+<div class="wrap">
   <header>
     <div>
       <h1>🔍 Job Scraper Dashboard</h1>
@@ -145,7 +131,6 @@
     <div class="controls">
       <label><input type="checkbox" id="autoRefresh" checked> Auto-refresh (60s)</label>
       <button id="refreshBtn">Refresh now</button>
-      <button id="logoutBtn">Log out</button>
     </div>
   </header>
 
@@ -153,6 +138,12 @@
     <div class="stats" id="statsRow"></div>
     <div class="site-list" id="siteList"></div>
   </div>
+
+  <details class="card kw-card" id="kwCard">
+    <summary>🔎 Filter keywords</summary>
+    <div class="kw-note">Changes are saved to Supabase and apply from the next scraper run. Keywords match whole words in the job title, case-insensitive.</div>
+    <div id="kwBody"></div>
+  </details>
 
   <div class="card drop-card">
     <h2>📉 Sharp drops in job count</h2>
@@ -202,103 +193,9 @@
 </div>
 
 <script>
-// ---------------------------------------------------------------------------
-// Supabase config — SUPABASE_URL matches the project db.py already uses.
-// SUPABASE_ANON_KEY is the public/anon key (Project Settings → API), safe to
-// ship in client code by design — never put the secret/service key here.
-// ---------------------------------------------------------------------------
-const SUPABASE_URL = "https://bopkycnbkgqhycevjutn.supabase.co";
-const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImJvcGt5Y25ia2dxaHljZXZqdXRuIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzU2NTg2NzUsImV4cCI6MjA5MTIzNDY3NX0.i571cyS3XqQ5W7M7nZ6AA7Xpemt4AExwIaV9g0ccHAo";
-
-const NEW_BADGE_GRACE_MS = 2 * 60 * 1000; // jobs stay NEW for ~2 min after being found (see markViewed)
-
 let allJobs = [];
 let lastViewedAt = null;
 let sites = [];
-
-// -- auth --
-
-function getTokens() {
-  return {
-    access: localStorage.getItem('sb_access_token'),
-    refresh: localStorage.getItem('sb_refresh_token'),
-  };
-}
-function setTokens(access, refresh) {
-  localStorage.setItem('sb_access_token', access);
-  localStorage.setItem('sb_refresh_token', refresh);
-}
-function clearTokens() {
-  localStorage.removeItem('sb_access_token');
-  localStorage.removeItem('sb_refresh_token');
-}
-
-function showLogin(message) {
-  document.getElementById('dashboard').style.display = 'none';
-  document.getElementById('loginScreen').style.display = 'block';
-  document.getElementById('loginError').textContent = message || '';
-  if (autoRefreshTimer) clearInterval(autoRefreshTimer);
-}
-
-function showDashboard() {
-  document.getElementById('loginScreen').style.display = 'none';
-  document.getElementById('dashboard').style.display = 'block';
-}
-
-async function login(email, password) {
-  const resp = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
-    method: 'POST',
-    headers: { 'apikey': SUPABASE_ANON_KEY, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email, password }),
-  });
-  if (!resp.ok) throw new Error('Invalid email or password');
-  const data = await resp.json();
-  setTokens(data.access_token, data.refresh_token);
-}
-
-async function refreshSession() {
-  const { refresh } = getTokens();
-  if (!refresh) return false;
-  try {
-    const resp = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
-      method: 'POST',
-      headers: { 'apikey': SUPABASE_ANON_KEY, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ refresh_token: refresh }),
-    });
-    if (!resp.ok) return false;
-    const data = await resp.json();
-    setTokens(data.access_token, data.refresh_token);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function supaFetch(path, options = {}) {
-  const doFetch = (token) => fetch(`${SUPABASE_URL}${path}`, {
-    ...options,
-    headers: {
-      'apikey': SUPABASE_ANON_KEY,
-      'Authorization': `Bearer ${token}`,
-      'Content-Type': 'application/json',
-      ...(options.headers || {}),
-    },
-  });
-
-  let resp = await doFetch(getTokens().access);
-  if (resp.status === 401) {
-    const refreshed = await refreshSession();
-    if (!refreshed) {
-      clearTokens();
-      showLogin('Session expired — please log in again.');
-      throw new Error('Session expired');
-    }
-    resp = await doFetch(getTokens().access);
-  }
-  return resp;
-}
-
-// -- rendering (same logic as the local dashboard) --
 
 function scoreBadge(score) {
   if (score === undefined || score === null || score < 0) {
@@ -427,13 +324,12 @@ function renderJobs() {
   });
 }
 
-// Soft delete (dismissed=true), not a DELETE: the scraper must still see the job
-// as "already seen", otherwise it would re-add it as new on the next run.
 async function dismissJob(jobId) {
   try {
-    const resp = await supaFetch(`/rest/v1/jobs?id=eq.${jobId}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ dismissed: true }),
+    const resp = await fetch('/api/dismiss', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: jobId }),
     });
     if (!resp.ok) throw new Error('dismiss failed');
     allJobs = allJobs.filter(j => j.id !== jobId);
@@ -450,65 +346,94 @@ async function markClicked(jobId) {
     renderJobs();
   }
   try {
-    await supaFetch(`/rest/v1/jobs?id=eq.${jobId}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ clicked_at: new Date().toISOString() }),
+    await fetch('/api/mark-clicked', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: jobId }),
     });
   } catch {
     // best-effort — the link already opened via target="_blank" regardless
   }
 }
 
-// -- data loading (direct Supabase REST, same shape db.py's functions return) --
-
 async function loadJobs() {
-  const jobsQuery = '/rest/v1/jobs?select=*&order=first_seen.desc&limit=300';
-  let resp = await supaFetch(`${jobsQuery}&or=(dismissed.is.null,dismissed.eq.false)`);
-  if (!resp.ok) resp = await supaFetch(jobsQuery);  // 'dismissed' column not migrated yet
-  allJobs = await resp.json();
-  const uvResp = await supaFetch('/rest/v1/ui_state?select=last_viewed_at&id=eq.1');
-  const uvRows = await uvResp.json();
-  lastViewedAt = uvRows[0]?.last_viewed_at || null;
+  const resp = await fetch('/api/jobs');
+  const data = await resp.json();
+  allJobs = data.jobs || [];
+  lastViewedAt = data.last_viewed_at;
   renderJobs();
 }
 
 async function loadSites() {
-  const base = 'name,url,source,last_scraped,last_status,job_count';
-  // Try with the drop-tracking columns; fall back if the DB migration isn't applied yet.
-  let resp = await supaFetch(`/rest/v1/sites?select=${base},drop_baseline,drop_since&order=name.asc&limit=1000`);
-  if (!resp.ok) resp = await supaFetch(`/rest/v1/sites?select=${base}&order=name.asc&limit=1000`);
-  sites = await resp.json();
+  const resp = await fetch('/api/sites');
+  const data = await resp.json();
+  sites = data.sites || [];
   renderStats();
 }
 
-async function markViewed() {
-  // Anchored to absolute time (now minus the grace window), not to when any
-  // one tab/session started — a job stays NEW for ~2 min after being found,
-  // consistently across however many tabs/devices you have open. Anchoring
-  // to "session start" instead would let one tab's refresh reset the clock
-  // for every other tab/device sharing this same row.
-  //
-  // A plain update, not an upsert: the row always exists (created during setup),
-  // and RLS only grants this role UPDATE on ui_state, not INSERT — a
-  // merge-duplicates POST silently fails here even though the row is already there.
-  const cutoff = new Date(Date.now() - NEW_BADGE_GRACE_MS).toISOString();
-  const resp = await supaFetch('/rest/v1/ui_state?id=eq.1', {
-    method: 'PATCH',
-    body: JSON.stringify({ last_viewed_at: cutoff }),
-  });
-  if (!resp.ok) {
-    console.warn('mark-viewed failed:', resp.status, await resp.text());
+const KW_GROUPS = [
+  ['role', 'Role keywords', 'Title must match at least one (student, intern, junior…)'],
+  ['field', 'Field keywords', 'Title must match at least one (software, engineer…)'],
+  ['exclude', 'Exclude keywords', 'Reject the job if the title matches any of these'],
+  ['location', 'Locations', 'Job location must contain one of these'],
+];
+
+function escAttr(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+}
+
+async function loadKeywords() {
+  const body = document.getElementById('kwBody');
+  try {
+    const resp = await fetch('/api/keywords');
+    const data = await resp.json();
+    if (!data.ok) { body.textContent = data.error || 'Could not load keywords.'; return; }
+    body.innerHTML = KW_GROUPS.map(([kind, title, hint]) => `
+      <div class="kw-group">
+        <h3>${title} (${data.keywords[kind].length})</h3>
+        <div class="hint">${hint}</div>
+        <div>${data.keywords[kind].map(k =>
+          `<span class="kw-chip">${escAttr(k)}<button title="Remove" data-kind="${kind}" data-kw="${escAttr(k)}">✕</button></span>`
+        ).join('')}</div>
+        <form class="kw-add" data-kind="${kind}">
+          <input type="text" placeholder="Add…" required>
+          <button type="submit">Add</button>
+        </form>
+      </div>`).join('');
+  } catch (e) {
+    body.textContent = 'Could not load keywords.';
   }
 }
+
+async function kwRequest(method, kind, keyword) {
+  const resp = await fetch('/api/keywords', {
+    method, headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kind, keyword }),
+  });
+  if (!resp.ok) alert('Saving the keyword failed.');
+  await loadKeywords();
+}
+
+document.getElementById('kwBody').addEventListener('click', e => {
+  const b = e.target.closest('button[data-kw]');
+  if (b) kwRequest('DELETE', b.dataset.kind, b.dataset.kw);
+});
+document.getElementById('kwBody').addEventListener('submit', e => {
+  e.preventDefault();
+  const f = e.target, input = f.querySelector('input');
+  if (input.value.trim()) kwRequest('POST', f.dataset.kind, input.value);
+});
+document.getElementById('kwCard').addEventListener('toggle', e => {
+  if (e.target.open) loadKeywords();
+});
 
 async function refreshAll() {
   await Promise.all([loadJobs(), loadSites()]);
   document.getElementById('lastRefreshed').textContent = 'Last refreshed: ' + new Date().toLocaleTimeString();
-  try {
-    await markViewed();
-  } catch {
-    // supaFetch already switched to the login screen if the session expired
-  }
+  // The server anchors this to (now - 2min), not to when this tab opened —
+  // so a job stays NEW for ~2 min after being found, consistently across
+  // however many tabs are open, instead of every refresh resetting the clock.
+  fetch('/api/mark-viewed', { method: 'POST' });
 }
 
 let autoRefreshTimer = null;
@@ -526,42 +451,7 @@ document.getElementById('categoryFilter').onchange = renderJobs;
 document.getElementById('timeFilter').onchange = renderJobs;
 document.getElementById('sortBy').onchange = renderJobs;
 
-document.getElementById('logoutBtn').onclick = () => {
-  clearTokens();
-  showLogin();
-};
-
-document.getElementById('loginForm').onsubmit = async (e) => {
-  e.preventDefault();
-  const email = document.getElementById('loginEmail').value.trim();
-  const password = document.getElementById('loginPassword').value;
-  document.getElementById('loginError').textContent = '';
-  try {
-    await login(email, password);
-    showDashboard();
-    await refreshAll();
-    scheduleAutoRefresh();
-  } catch (err) {
-    document.getElementById('loginError').textContent = err.message || 'Login failed';
-  }
-};
-
-// -- boot --
-
-(async function init() {
-  const { access } = getTokens();
-  if (!access) {
-    showLogin();
-    return;
-  }
-  try {
-    showDashboard();
-    await refreshAll();
-    scheduleAutoRefresh();
-  } catch {
-    // supaFetch already switched to the login screen on auth failure
-  }
-})();
+refreshAll().then(scheduleAutoRefresh);
 </script>
 </body>
 </html>

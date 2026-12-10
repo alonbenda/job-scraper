@@ -23,6 +23,7 @@ import re
 import random
 import threading
 import atexit
+import db
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from datetime import datetime
@@ -70,6 +71,37 @@ def load_config() -> dict:
             return json.load(f)
     logger.error(f"Config file not found: {CONFIG_FILE}")
     sys.exit(1)
+
+
+_KEYWORD_CONFIG_KEYS = {
+    "role": "role_keywords",
+    "field": "field_keywords",
+    "exclude": "exclude_keywords",
+    "location": "location_filter",
+}
+
+
+def apply_db_keywords(config: dict) -> dict:
+    """
+    Overlay the dashboard-managed filter keywords (Supabase `keywords` table)
+    onto config. config.json's lists are only the fallback: used when Supabase
+    isn't configured, the table is unreachable, or it hasn't been seeded yet
+    (completely empty). Once the table has rows, it is authoritative for every
+    kind — including a kind the user deliberately emptied.
+    """
+    if not db.is_configured():
+        return config
+    kws = db.get_keywords()
+    if kws is None:
+        logger.warning("Could not read keywords from Supabase — using config.json's lists.")
+        return config
+    if not any(kws.values()):
+        logger.info("Supabase keywords table is empty — using config.json's lists.")
+        return config
+    for kind, key in _KEYWORD_CONFIG_KEYS.items():
+        config[key] = kws[kind]
+    logger.info("Using filter keywords from Supabase.")
+    return config
 
 
 def save_config(config: dict):
@@ -1374,7 +1406,7 @@ def load_cv_skills(config: dict) -> dict | None:
 
     cv_full_path = Path(cv_path)
     if not cv_full_path.is_absolute():
-        cv_full_path = SCRIPT_DIR / cv_path
+        cv_full_path = SCRIPT_DIR.parent / cv_path  # relative to the project root
 
     if not cv_full_path.exists():
         logger.warning(f"CV file not found: {cv_full_path}")
@@ -1883,7 +1915,7 @@ def build_email_html(new_jobs: list[dict], config: dict,
 # ---------------------------------------------------------------------------
 
 def run_scraper():
-    config = load_config()
+    config = apply_db_keywords(load_config())
     role_keywords = config.get("role_keywords", ["student", "intern", "internship"])
     field_keywords = config.get("field_keywords", ["software", "engineer"])
     exclude_keywords = config.get("exclude_keywords", [])
