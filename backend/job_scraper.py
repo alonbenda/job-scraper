@@ -1,11 +1,11 @@
 """
 Job Scraper v2 - Monitors 90+ career pages for jobs matching your keywords.
-Sends email notifications when new matching jobs are found.
+Stores every job that could match any user's keywords in Supabase; each user's
+dashboard then filters them by that user's own keywords.
 
 Usage:
     python job_scraper.py              # Run a scan
     python job_scraper.py --setup      # Interactive setup wizard
-    python job_scraper.py --test-email # Send a test email
     python job_scraper.py --reset      # Clear seen jobs and rescan
     python job_scraper.py --list       # Show all configured sites
 """
@@ -17,15 +17,12 @@ import time
 import logging
 from logging.handlers import RotatingFileHandler
 import argparse
-import smtplib
 import hashlib
 import re
 import random
 import threading
 import atexit
 import db
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
 from datetime import datetime
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeout
@@ -41,7 +38,6 @@ from job_store import get_store
 SCRIPT_DIR = Path(__file__).parent
 CONFIG_FILE = SCRIPT_DIR / "config.json"
 SEEN_JOBS_FILE = SCRIPT_DIR / "seen_jobs.json"
-CV_FILE = SCRIPT_DIR / "cv_skills.json"  # Cached parsed CV skills
 MIN_DESC_CHARS = 300  # Shorter page text is a JS app's nav/header, not a job description
 DESC_FETCH_DELAY = (0.5, 1.5)  # random pause (seconds) between description fetches, to look less robotic
 MAX_DESC_FETCHES_PER_RUN = 100  # Cap on description fetches for jobs without a role keyword in the title
@@ -83,24 +79,24 @@ _KEYWORD_CONFIG_KEYS = {
 
 def apply_db_keywords(config: dict) -> dict:
     """
-    Overlay the dashboard-managed filter keywords (Supabase `keywords` table)
-    onto config. config.json's lists are only the fallback: used when Supabase
-    isn't configured, the table is unreachable, or it hasn't been seeded yet
-    (completely empty). Once the table has rows, it is authoritative for every
-    kind — including a kind the user deliberately emptied.
+    Overlay the combined users' filter keywords (Supabase `keywords` table, see
+    db.combine_keyword_rows) onto config, so the scraper stores every job that
+    could match at least one user. config.json's lists are only the fallback:
+    used when Supabase isn't configured, the table is unreachable, or nobody
+    has any keywords yet.
     """
     if not db.is_configured():
         return config
-    kws = db.get_keywords()
-    if kws is None:
-        logger.warning("Could not read keywords from Supabase — using config.json's lists.")
-        return config
-    if not any(kws.values()):
-        logger.info("Supabase keywords table is empty — using config.json's lists.")
+    rows = db.get_keyword_rows()
+    combined = db.combine_keyword_rows(rows) if rows is not None else None
+    if combined is None:
+        logger.warning("No usable keywords in Supabase — using config.json's lists.")
         return config
     for kind, key in _KEYWORD_CONFIG_KEYS.items():
-        config[key] = kws[kind]
-    logger.info("Using filter keywords from Supabase.")
+        config[key] = combined[kind]
+    logger.info(f"Using combined user keywords from Supabase "
+                f"({len(combined['role'])} role, {len(combined['field'])} field, "
+                f"{len(combined['exclude'])} exclude, {len(combined['location'])} location).")
     return config
 
 
@@ -109,43 +105,6 @@ def save_config(config: dict):
         json.dump(config, f, indent=2, ensure_ascii=False)
     logger.info(f"Config saved to {CONFIG_FILE}")
 
-
-def send_email(config: dict, subject: str, body_html: str):
-    """
-    Send an email via SMTP. Credentials come only from environment variables
-    (SENDER_EMAIL, SENDER_PASSWORD, RECIPIENT_EMAIL) — never from config.json —
-    so nothing secret ever gets written to disk or committed. config.json only
-    supplies the non-secret bits (enabled, smtp_server, smtp_port).
-    """
-    email_cfg = config["email"]
-    if not email_cfg.get("enabled"):
-        logger.info("Email disabled – skipping.")
-        return
-
-    sender_email = os.environ.get("SENDER_EMAIL", "")
-    sender_password = os.environ.get("SENDER_PASSWORD", "")
-    recipient_email = os.environ.get("RECIPIENT_EMAIL", "")
-    if not (sender_email and sender_password and recipient_email):
-        logger.warning("Email enabled but SENDER_EMAIL/SENDER_PASSWORD/RECIPIENT_EMAIL "
-                        "are not all set as environment variables – skipping.")
-        return
-
-    msg = MIMEMultipart("alternative")
-    msg["Subject"] = subject
-    msg["From"] = sender_email
-    msg["To"] = recipient_email
-    msg.attach(MIMEText(body_html, "html"))
-
-    try:
-        with smtplib.SMTP(email_cfg["smtp_server"], email_cfg["smtp_port"]) as server:
-            server.ehlo()
-            server.starttls()
-            server.ehlo()
-            server.login(sender_email, sender_password)
-            server.sendmail(sender_email, recipient_email, msg.as_string())
-        logger.info(f"Email sent to {recipient_email}")
-    except Exception as e:
-        logger.error(f"Failed to send email: {e}")
 
 # ---------------------------------------------------------------------------
 # Selenium driver
@@ -1256,193 +1215,6 @@ def assign_job_ids(jobs: list[dict], context_jobs: list[dict] = None) -> None:
         else:
             job["id"] = job_id(job, canon)
 
-# ---------------------------------------------------------------------------
-# CV Parsing & Job Fit Scoring
-# ---------------------------------------------------------------------------
-
-# Common tech skills and keywords to look for in CVs and job descriptions
-_TECH_SKILLS = {
-    # Programming languages
-    "python", "java", "javascript", "typescript", "c++", "c#", "go", "golang",
-    "rust", "ruby", "php", "swift", "kotlin", "scala", "r", "matlab", "perl",
-    "bash", "shell", "powershell", "sql", "html", "css", "assembly",
-    # Frameworks & libraries
-    "react", "angular", "vue", "node.js", "nodejs", "express", "django", "flask",
-    "fastapi", "spring", "spring boot", ".net", "asp.net", "rails", "laravel",
-    "next.js", "nextjs", "nuxt", "svelte", "tailwind", "bootstrap",
-    "tensorflow", "pytorch", "keras", "scikit-learn", "pandas", "numpy",
-    "matplotlib", "opencv", "selenium",
-    # Databases
-    "mysql", "postgresql", "postgres", "mongodb", "redis", "elasticsearch",
-    "dynamodb", "cassandra", "sqlite", "oracle", "sql server", "neo4j",
-    "firebase", "supabase",
-    # Cloud & DevOps
-    "aws", "azure", "gcp", "google cloud", "docker", "kubernetes", "k8s",
-    "terraform", "ansible", "jenkins", "ci/cd", "cicd", "github actions",
-    "gitlab", "circleci", "helm", "prometheus", "grafana", "datadog",
-    "cloudformation", "serverless", "lambda", "ec2", "s3",
-    # Tools & concepts
-    "git", "linux", "unix", "rest", "restful", "graphql", "grpc",
-    "microservices", "api", "apis", "agile", "scrum", "jira", "confluence",
-    "kafka", "rabbitmq", "celery", "nginx", "apache",
-    # Data & ML
-    "machine learning", "deep learning", "nlp", "natural language processing",
-    "computer vision", "data science", "data engineering", "data analysis",
-    "big data", "spark", "hadoop", "airflow", "etl", "data pipeline",
-    "statistics", "a/b testing", "ab testing",
-    # Security
-    "cybersecurity", "penetration testing", "siem", "soc", "firewall",
-    "encryption", "oauth", "jwt", "ssl", "tls",
-    # Soft skills & concepts
-    "algorithms", "data structures", "oop", "object oriented",
-    "design patterns", "system design", "distributed systems",
-    "multithreading", "concurrency", "networking", "tcp/ip",
-    "operating systems", "embedded", "firmware", "rtos",
-    "qa", "testing", "unit testing", "integration testing", "automation",
-    # Degrees & fields
-    "computer science", "software engineering", "electrical engineering",
-    "information systems", "mathematics", "physics", "data science",
-    "bsc", "b.sc", "msc", "m.sc", "phd", "bachelor", "master",
-}
-
-
-def parse_cv(cv_path: str) -> dict:
-    """
-    Parse a CV file (PDF, DOCX, or TXT) and extract skills and keywords.
-    Returns a dict with 'skills' (set), 'raw_text' (str), and 'file' (str).
-    """
-    cv_path = Path(cv_path)
-    if not cv_path.exists():
-        logger.warning(f"CV file not found: {cv_path}")
-        return {"skills": set(), "raw_text": "", "file": str(cv_path)}
-
-    raw_text = ""
-    ext = cv_path.suffix.lower()
-
-    try:
-        if ext == ".pdf":
-            raw_text = _read_pdf(cv_path)
-        elif ext in (".docx", ".doc"):
-            raw_text = _read_docx(cv_path)
-        elif ext == ".txt":
-            raw_text = cv_path.read_text(encoding="utf-8", errors="replace")
-        else:
-            logger.warning(f"Unsupported CV format: {ext}. Use PDF, DOCX, or TXT.")
-            return {"skills": set(), "raw_text": "", "file": str(cv_path)}
-    except Exception as e:
-        logger.error(f"Error reading CV: {e}")
-        return {"skills": set(), "raw_text": "", "file": str(cv_path)}
-
-    # Extract skills from CV text
-    skills = _extract_skills(raw_text)
-    logger.info(f"📄 CV parsed: {len(skills)} skills found from {cv_path.name}")
-    logger.info(f"   Skills: {', '.join(sorted(skills)[:20])}{'...' if len(skills) > 20 else ''}")
-
-    return {"skills": skills, "raw_text": raw_text, "file": str(cv_path)}
-
-
-def _read_pdf(path: Path) -> str:
-    """Extract text from a PDF file."""
-    try:
-        import fitz  # PyMuPDF
-        doc = fitz.open(str(path))
-        text = ""
-        for page in doc:
-            text += page.get_text()
-        doc.close()
-        return text
-    except ImportError:
-        pass
-
-    # Fallback: pdfplumber
-    try:
-        import pdfplumber
-        text = ""
-        with pdfplumber.open(str(path)) as pdf:
-            for page in pdf.pages:
-                page_text = page.extract_text()
-                if page_text:
-                    text += page_text + "\n"
-        return text
-    except ImportError:
-        logger.error("Install PyMuPDF or pdfplumber to parse PDFs: pip install PyMuPDF --break-system-packages")
-        return ""
-
-
-def _read_docx(path: Path) -> str:
-    """Extract text from a DOCX file."""
-    try:
-        from docx import Document
-        doc = Document(str(path))
-        return "\n".join(p.text for p in doc.paragraphs)
-    except ImportError:
-        logger.error("Install python-docx to parse DOCX: pip install python-docx --break-system-packages")
-        return ""
-
-
-def _extract_skills(text: str) -> set:
-    """Extract recognized skills/technologies from text."""
-    text_lower = text.lower()
-    found = set()
-    for skill in _TECH_SKILLS:
-        # Use word boundary matching for short skills to avoid false positives
-        if len(skill) <= 2:
-            if re.search(r'\b' + re.escape(skill) + r'\b', text_lower):
-                found.add(skill)
-        else:
-            if skill in text_lower:
-                found.add(skill)
-    return found
-
-
-def load_cv_skills(config: dict) -> dict | None:
-    """
-    Load CV skills — from cache if available, otherwise parse the CV.
-    Returns None if no CV is configured.
-    """
-    cv_path = config.get("cv_path", "")
-    if not cv_path:
-        return None
-
-    cv_full_path = Path(cv_path)
-    if not cv_full_path.is_absolute():
-        cv_full_path = SCRIPT_DIR.parent / cv_path  # relative to the project root
-
-    if not cv_full_path.exists():
-        logger.warning(f"CV file not found: {cv_full_path}")
-        return None
-
-    # Check if we have a cached version that's still fresh
-    if CV_FILE.exists():
-        try:
-            with open(CV_FILE, "r", encoding="utf-8") as f:
-                cached = json.load(f)
-            # Re-parse if CV file changed
-            cv_mtime = cv_full_path.stat().st_mtime
-            if cached.get("cv_mtime") == cv_mtime:
-                cached["skills"] = set(cached["skills"])
-                return cached
-        except Exception:
-            pass
-
-    # Parse CV fresh
-    cv_data = parse_cv(cv_full_path)
-    if not cv_data["skills"]:
-        return cv_data
-
-    # Cache it
-    cache = {
-        "skills": list(cv_data["skills"]),
-        "raw_text": cv_data["raw_text"],
-        "file": cv_data["file"],
-        "cv_mtime": cv_full_path.stat().st_mtime,
-    }
-    with open(CV_FILE, "w", encoding="utf-8") as f:
-        json.dump(cache, f, indent=2, ensure_ascii=False)
-
-    return cv_data
-
-
 def _jobposting_description(html: str) -> str:
     """Description from a schema.org JobPosting JSON-LD block, which many JS-rendered
     career sites (Phenom, Salesforce, ...) embed for search engines even though the
@@ -1558,80 +1330,6 @@ def fetch_job_description(job: dict, config: dict) -> str:
     return ""
 
 
-def calculate_fit_score(cv_data: dict, job_description: str, job_title: str) -> dict:
-    """
-    Calculate how well a CV matches a job description.
-    Returns dict with 'score' (0-100), 'matched_skills', 'missing_skills'.
-    """
-    if not cv_data or not cv_data.get("skills"):
-        return {"score": 0, "matched_skills": [], "missing_skills": [], "total_job_skills": 0}
-
-    cv_skills = cv_data["skills"]
-    job_text = (job_description + " " + job_title).lower()
-
-    # Extract skills from job description
-    job_skills = _extract_skills(job_text)
-
-    if not job_skills:
-        return {"score": 0, "matched_skills": [], "missing_skills": [], "total_job_skills": 0}
-
-    # Find overlap
-    matched = cv_skills & job_skills
-    missing = job_skills - cv_skills
-
-    # Score: percentage of job skills that appear in CV
-    score = round((len(matched) / len(job_skills)) * 100)
-
-    return {
-        "score": score,
-        "matched_skills": sorted(matched),
-        "missing_skills": sorted(missing),
-        "total_job_skills": len(job_skills),
-    }
-
-
-def score_jobs(jobs: list[dict], cv_data: dict, config: dict) -> list[dict]:
-    """
-    Fetch job descriptions and calculate fit scores for a list of jobs.
-    Adds 'fit_score', 'matched_skills', 'missing_skills' to each job dict.
-    """
-    if not cv_data or not cv_data.get("skills"):
-        logger.info("No CV configured — skipping fit scoring.")
-        return jobs
-
-    logger.info(f"📊 Scoring {len(jobs)} job(s) against your CV...")
-
-    for i, job in enumerate(jobs):
-        try:
-            desc = fetch_job_description(job, config)
-            if desc:
-                fit = calculate_fit_score(cv_data, desc, job.get("title", ""))
-                job["fit_score"] = fit["score"]
-                job["matched_skills"] = fit["matched_skills"]
-                job["missing_skills"] = fit["missing_skills"]
-                job["total_job_skills"] = fit["total_job_skills"]
-                logger.info(f"  [{i+1}/{len(jobs)}] {job['title']} @ {job['site']} → {fit['score']}% fit ({len(fit['matched_skills'])}/{fit['total_job_skills']} skills)")
-            else:
-                job["fit_score"] = -1  # Couldn't fetch description
-                job["matched_skills"] = []
-                job["missing_skills"] = []
-                job["total_job_skills"] = 0
-                logger.info(f"  [{i+1}/{len(jobs)}] {job['title']} @ {job['site']} → N/A (couldn't read job page)")
-
-            # Small delay to be polite
-            time.sleep(0.5)
-
-        except Exception as e:
-            job["fit_score"] = -1
-            job["matched_skills"] = []
-            job["missing_skills"] = []
-            job["total_job_skills"] = 0
-            logger.debug(f"  Error scoring {job.get('title', '?')}: {e}")
-
-    # Sort by fit score (highest first), N/A at the end
-    jobs.sort(key=lambda j: j.get("fit_score", -1), reverse=True)
-    return jobs
-
 def _categorize_job(job: dict) -> str:
     """Categorize a job as 'student', 'junior' or 'maybe' (description was inconclusive)."""
     if job.get("category") == "maybe":
@@ -1642,273 +1340,6 @@ def _categorize_job(job: dict) -> str:
             return "student"
     return "junior"
 
-
-def build_email_html(new_jobs: list[dict], config: dict,
-                     failed_sites: list[str] = None, empty_sites: list[str] = None,
-                     dropped_sites: list[dict] = None) -> str:
-    role_kws = config.get("role_keywords", [])
-    field_kws = config.get("field_keywords", [])
-    has_cv = bool(config.get("cv_path"))
-    failed_sites = failed_sites or []
-    empty_sites = empty_sites or []
-    dropped_sites = dropped_sites or []
-
-    def _score_badge(score):
-        """Return an HTML badge for the fit score with color coding."""
-        if score < 0:
-            return '<span style="background:#f3f4f6;padding:2px 8px;border-radius:4px;font-size:11px;color:#6b7280;">N/A</span>'
-        if score >= 75:
-            color, bg = "#166534", "#dcfce7"  # Green
-        elif score >= 50:
-            color, bg = "#854d0e", "#fef9c3"  # Yellow
-        elif score >= 25:
-            color, bg = "#9a3412", "#ffedd5"  # Orange
-        else:
-            color, bg = "#991b1b", "#fee2e2"  # Red
-        return f'<span style="background:{bg};padding:2px 8px;border-radius:4px;font-size:12px;font-weight:bold;color:{color};">{score}%</span>'
-
-    def _build_jobs_table(jobs_list, has_cv):
-        """Build an HTML table for a list of jobs."""
-        if not jobs_list:
-            return ""
-
-        # Sort by fit score if CV configured
-        if has_cv:
-            jobs_list = sorted(jobs_list, key=lambda j: j.get("fit_score", -1), reverse=True)
-
-        fit_header = ""
-        if has_cv:
-            fit_header = '<th style="padding:10px 12px;text-align:center;border-bottom:2px solid #e2e8f0;">CV Fit</th>'
-
-        rows = ""
-        for job in jobs_list:
-            link_html = f'<a href="{job["link"]}" style="color:#2563eb;">Apply →</a>' if job.get("link") else "N/A"
-            roles = ", ".join(job.get("matched_roles", []))
-            fields = ", ".join(job.get("matched_fields", []))
-            posted = job.get("posted_date", "") or "—"
-            # Shown under the company: two openings can now share a title at the
-            # same company, and location is often the only visible difference
-            location = job.get("location", "")
-            location_html = (
-                f'<div style="font-size:11px;color:#6b7280;margin-top:2px;">📍 {location}</div>'
-                if location else ""
-            )
-
-            fit_html = ""
-            if has_cv:
-                score = job.get("fit_score", -1)
-                matched_s = job.get("matched_skills", [])
-                missing_s = job.get("missing_skills", [])
-                tooltip = ""
-                if matched_s or missing_s:
-                    tooltip = f"✅ You have: {', '.join(matched_s[:10])}"
-                    if missing_s:
-                        tooltip += f"\\n❌ Missing: {', '.join(missing_s[:10])}"
-                fit_html = f"""
-                    <td style="padding:8px 12px;border-bottom:1px solid #eee;text-align:center;" title="{tooltip}">
-                        {_score_badge(score)}
-                    </td>"""
-
-            rows += f"""
-                <tr>
-                    <td style="padding:8px 12px;border-bottom:1px solid #eee;">{job['title']}</td>
-                    <td style="padding:8px 12px;border-bottom:1px solid #eee;">{job['site']}{location_html}</td>
-                    {fit_html}
-                    <td style="padding:8px 12px;border-bottom:1px solid #eee;white-space:nowrap;">
-                        <span style="background:#fef3c7;padding:2px 6px;border-radius:4px;font-size:11px;color:#92400e;">{posted}</span>
-                    </td>
-                    <td style="padding:8px 12px;border-bottom:1px solid #eee;">
-                        <span style="background:#dcfce7;padding:2px 6px;border-radius:4px;font-size:11px;color:#166534;">{roles}</span>
-                        <span style="background:#e0f2fe;padding:2px 6px;border-radius:4px;font-size:11px;color:#1e40af;">{fields}</span>
-                    </td>
-                    <td style="padding:8px 12px;border-bottom:1px solid #eee;">{link_html}</td>
-                </tr>"""
-
-        return f"""
-        <table style="border-collapse:collapse;width:100%;font-size:14px;">
-            <thead>
-                <tr style="background:#f8fafc;">
-                    <th style="padding:10px 12px;text-align:left;border-bottom:2px solid #e2e8f0;">Job Title</th>
-                    <th style="padding:10px 12px;text-align:left;border-bottom:2px solid #e2e8f0;">Company</th>
-                    {fit_header}
-                    <th style="padding:10px 12px;text-align:left;border-bottom:2px solid #e2e8f0;">Posted</th>
-                    <th style="padding:10px 12px;text-align:left;border-bottom:2px solid #e2e8f0;">Keywords</th>
-                    <th style="padding:10px 12px;text-align:left;border-bottom:2px solid #e2e8f0;">Link</th>
-                </tr>
-            </thead>
-            <tbody>{rows}</tbody>
-        </table>"""
-
-    # Split jobs into categories
-    student_jobs = [j for j in new_jobs if _categorize_job(j) == "student"]
-    junior_jobs = [j for j in new_jobs if _categorize_job(j) == "junior"]
-    maybe_jobs = [j for j in new_jobs if _categorize_job(j) == "maybe"]
-
-    # Build sections
-    jobs_section = ""
-
-    if student_jobs:
-        jobs_section += f"""
-        <div style="background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;padding:16px;margin-bottom:20px;">
-            <h2 style="margin:0 0 12px;font-size:18px;color:#166534;">🎓 Student / Intern Positions ({len(student_jobs)})</h2>
-            {_build_jobs_table(student_jobs, has_cv)}
-        </div>"""
-
-    if junior_jobs:
-        jobs_section += f"""
-        <div style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;padding:16px;margin-bottom:20px;">
-            <h2 style="margin:0 0 12px;font-size:18px;color:#1e40af;">🚀 Junior / Entry-Level Positions ({len(junior_jobs)})</h2>
-            {_build_jobs_table(junior_jobs, has_cv)}
-        </div>"""
-
-    if maybe_jobs:
-        jobs_section += f"""
-        <div style="background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:16px;margin-bottom:20px;">
-            <h2 style="margin:0 0 12px;font-size:18px;color:#92400e;">❓ Not Sure — Check Manually ({len(maybe_jobs)})</h2>
-            <p style="margin:0 0 12px;font-size:12px;color:#78350f;">No "junior" in the title and the description didn't settle it. You can remove irrelevant ones from the dashboard.</p>
-            {_build_jobs_table(maybe_jobs, has_cv)}
-        </div>"""
-
-    # Skills breakdown for all jobs with CV
-    skills_detail = ""
-    if has_cv and new_jobs:
-        all_sorted = sorted(new_jobs, key=lambda j: j.get("fit_score", -1), reverse=True)
-        detail_rows = ""
-        for job in all_sorted:
-            score = job.get("fit_score", -1)
-            if score < 0:
-                continue
-            matched_s = job.get("matched_skills", [])
-            missing_s = job.get("missing_skills", [])
-            matched_html = ", ".join(f'<span style="background:#dcfce7;padding:1px 4px;border-radius:3px;font-size:10px;color:#166534;">{s}</span>' for s in matched_s[:8])
-            missing_html = ", ".join(f'<span style="background:#fee2e2;padding:1px 4px;border-radius:3px;font-size:10px;color:#991b1b;">{s}</span>' for s in missing_s[:8])
-            if not matched_html and not missing_html:
-                continue
-            category_icon = {"student": "🎓", "maybe": "❓"}.get(_categorize_job(job), "🚀")
-            detail_rows += f"""
-            <tr>
-                <td style="padding:4px 8px;border-bottom:1px solid #f3f4f6;font-size:12px;">{category_icon} {job['title'][:40]}</td>
-                <td style="padding:4px 8px;border-bottom:1px solid #f3f4f6;font-size:12px;">{_score_badge(score)}</td>
-                <td style="padding:4px 8px;border-bottom:1px solid #f3f4f6;font-size:11px;">{matched_html or "—"}</td>
-                <td style="padding:4px 8px;border-bottom:1px solid #f3f4f6;font-size:11px;">{missing_html or "—"}</td>
-            </tr>"""
-
-        if detail_rows:
-            skills_detail = f"""
-            <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:16px;margin-top:16px;">
-                <h3 style="margin:0 0 12px;font-size:15px;color:#334155;">📊 Skills Breakdown</h3>
-                <table style="border-collapse:collapse;width:100%;font-size:12px;">
-                    <thead>
-                        <tr>
-                            <th style="padding:6px 8px;text-align:left;border-bottom:1px solid #cbd5e1;">Job</th>
-                            <th style="padding:6px 8px;text-align:center;border-bottom:1px solid #cbd5e1;">Score</th>
-                            <th style="padding:6px 8px;text-align:left;border-bottom:1px solid #cbd5e1;">✅ Your Skills</th>
-                            <th style="padding:6px 8px;text-align:left;border-bottom:1px solid #cbd5e1;">❌ Missing</th>
-                        </tr>
-                    </thead>
-                    <tbody>{detail_rows}</tbody>
-                </table>
-            </div>"""
-
-    if jobs_section:
-        jobs_section += skills_detail
-        jobs_section += f"""
-        <p style="margin-top:12px;color:#999;font-size:11px;">
-            ℹ️ Posted date shown when available. "—" means the site doesn't display a date.
-            {' CV Fit shows % of job skills matching your CV.' if has_cv else ''}
-        </p>"""
-
-    # Build problem sites section
-    problem_section = ""
-    if failed_sites or empty_sites:
-        problem_rows = ""
-        for name in failed_sites:
-            problem_rows += f"""
-            <tr>
-                <td style="padding:6px 12px;border-bottom:1px solid #fee2e2;">{name}</td>
-                <td style="padding:6px 12px;border-bottom:1px solid #fee2e2;">
-                    <span style="background:#fee2e2;padding:2px 8px;border-radius:4px;font-size:11px;color:#991b1b;">❌ Crashed / Error</span>
-                </td>
-            </tr>"""
-        for name in empty_sites:
-            problem_rows += f"""
-            <tr>
-                <td style="padding:6px 12px;border-bottom:1px solid #fef3c7;">{name}</td>
-                <td style="padding:6px 12px;border-bottom:1px solid #fef3c7;">
-                    <span style="background:#fef3c7;padding:2px 8px;border-radius:4px;font-size:11px;color:#92400e;">⚠️ 0 jobs found</span>
-                </td>
-            </tr>"""
-
-        total_problems = len(failed_sites) + len(empty_sites)
-        problem_section = f"""
-        <div style="background:#fef2f2;border:1px solid #fecaca;border-radius:8px;padding:16px;margin-top:24px;">
-            <h3 style="margin:0 0 12px;font-size:16px;color:#991b1b;">⚠️ {total_problems} Site(s) Could Not Be Accessed</h3>
-            <p style="margin:0 0 12px;font-size:13px;color:#7f1d1d;">These companies' career pages were unreachable or returned no jobs. You may want to check them manually.</p>
-            <table style="border-collapse:collapse;width:100%;font-size:13px;">
-                <thead>
-                    <tr>
-                        <th style="padding:8px 12px;text-align:left;border-bottom:2px solid #fca5a5;">Company</th>
-                        <th style="padding:8px 12px;text-align:left;border-bottom:2px solid #fca5a5;">Issue</th>
-                    </tr>
-                </thead>
-                <tbody>{problem_rows}</tbody>
-            </table>
-        </div>"""
-
-    # Sites whose job count dropped sharply (likely changed HTML, scraper now grabbing junk)
-    drop_section = ""
-    if dropped_sites:
-        drop_rows = "".join(f"""
-            <tr>
-                <td style="padding:6px 12px;border-bottom:1px solid #fde68a;">{d['name']}</td>
-                <td style="padding:6px 12px;border-bottom:1px solid #fde68a;">
-                    <span style="background:#fef3c7;padding:2px 8px;border-radius:4px;font-size:11px;color:#92400e;">📉 {d['count']} jobs (typically ~{d['baseline']})</span>
-                </td>
-            </tr>""" for d in dropped_sites)
-        drop_section = f"""
-        <div style="background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:16px;margin-top:24px;">
-            <h3 style="margin:0 0 12px;font-size:16px;color:#92400e;">📉 {len(dropped_sites)} Site(s) With a Sharp Drop in Jobs</h3>
-            <p style="margin:0 0 12px;font-size:13px;color:#78350f;">These sites returned far fewer jobs than usual — their page structure may have changed. Worth checking manually.</p>
-            <table style="border-collapse:collapse;width:100%;font-size:13px;">
-                <thead>
-                    <tr>
-                        <th style="padding:8px 12px;text-align:left;border-bottom:2px solid #fcd34d;">Company</th>
-                        <th style="padding:8px 12px;text-align:left;border-bottom:2px solid #fcd34d;">Jobs found</th>
-                    </tr>
-                </thead>
-                <tbody>{drop_rows}</tbody>
-            </table>
-        </div>"""
-
-    # Count by category for the header
-    student_count =len([j for j in new_jobs if _categorize_job(j) == "student"])
-    junior_count = len([j for j in new_jobs if _categorize_job(j) == "junior"])
-    category_summary = []
-    if student_count:
-        category_summary.append(f"🎓 {student_count} Student/Intern")
-    if junior_count:
-        category_summary.append(f"🚀 {junior_count} Junior/Entry-Level")
-    if len(maybe_jobs):
-        category_summary.append(f"❓ {len(maybe_jobs)} Not Sure")
-    category_text = " | ".join(category_summary) if category_summary else ""
-
-    return f"""
-    <html>
-    <body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#1a1a1a;max-width:950px;margin:0 auto;padding:20px;">
-        <div style="background:linear-gradient(135deg,#2563eb,#7c3aed);color:white;padding:24px;border-radius:12px;margin-bottom:20px;">
-            <h1 style="margin:0;font-size:24px;">🔔 {len(new_jobs)} New Engineering Job(s) in Israel!</h1>
-            <p style="margin:8px 0 0;opacity:0.9;">{category_text}</p>
-            <p style="margin:4px 0 0;opacity:0.7;font-size:13px;">{datetime.now().strftime('%B %d, %Y %H:%M')}</p>
-        </div>
-        {jobs_section}
-        {problem_section}
-        {drop_section}
-        <p style="margin-top:16px;color:#999;font-size:11px;">
-            Sent by Job Scraper v2 • {datetime.now().strftime('%Y-%m-%d %H:%M')}
-        </p>
-    </body>
-    </html>
-    """
 
 # ---------------------------------------------------------------------------
 # Main logic
@@ -2203,27 +1634,9 @@ def run_scraper():
         for d in dropped_sites:
             logger.warning(f"     📉 {d['name']}: {d['count']} jobs (typically ~{d['baseline']})")
 
-    # --- CV Fit Scoring ---
-    cv_data = load_cv_skills(config)
-    if all_new_jobs and cv_data and cv_data.get("skills"):
-        all_new_jobs = score_jobs(all_new_jobs, cv_data, config)
-
-    # Send notification
-    problem_sites = failed_sites + empty_sites
-    if all_new_jobs or problem_sites or dropped_sites:
-        logger.info(f"🎉 Sending email with {len(all_new_jobs)} new job(s), {len(problem_sites)} problem site(s), {len(dropped_sites)} dropped site(s)...")
-        email_html = build_email_html(all_new_jobs, config, failed_sites, empty_sites, dropped_sites)
-        subject_parts = []
-        if all_new_jobs:
-            subject_parts.append(f"🔔 {len(all_new_jobs)} New Job(s)")
-        if problem_sites:
-            subject_parts.append(f"⚠️ {len(problem_sites)} Site(s) Failed")
-        if dropped_sites:
-            subject_parts.append(f"📉 {len(dropped_sites)} Site(s) Dropped")
-        send_email(config, " | ".join(subject_parts) + " – Job Scraper", email_html)
-        for job in all_new_jobs:
-            logger.info(f"  NEW: {job['title']} @ {job['site']}")
-    else:
+    for job in all_new_jobs:
+        logger.info(f"  NEW: {job['title']} @ {job['site']}")
+    if not all_new_jobs:
         logger.info("No new matching jobs found this scan.")
 
     return all_new_jobs
@@ -2247,34 +1660,8 @@ def setup_wizard():
     if kw_input:
         config["field_keywords"] = [k.strip().lower() for k in kw_input.split(",") if k.strip()]
 
-    # Email
-    print("\n--- Email Setup ---")
-    print("Email credentials are never stored in config.json — set them as environment")
-    print("variables instead, then flip \"email.enabled\" to true in config.json:")
-    print("  SENDER_EMAIL, SENDER_PASSWORD (Gmail App Password: https://myaccount.google.com/apppasswords), RECIPIENT_EMAIL")
-    enable_input = input(f"Enable email now? [{'y' if config['email'].get('enabled') else 'n'}]: ").strip().lower()
-    if enable_input:
-        config["email"]["enabled"] = enable_input in ("y", "yes")
-
     save_config(config)
     print(f"\n✅ Configuration saved! {len(config['urls'])} sites configured.")
-    print("   Run: python job_scraper.py --test-email")
-
-
-def test_email():
-    config = load_config()
-    test_jobs = [{
-        "title": "Software Engineer Intern (Test)",
-        "site": "Test Company",
-        "link": "https://example.com/job/123",
-        "matched_keywords": ["intern", "software", "engineer"],
-        "matched_roles": ["intern"],
-        "matched_fields": ["software", "engineer"],
-        "posted_date": "Feb 10, 2026",
-    }]
-    html = build_email_html(test_jobs, config)
-    send_email(config, "🧪 Test Email – Job Scraper v2", html)
-    print("Test email sent! Check your inbox.")
 
 
 def list_sites():
@@ -2350,7 +1737,6 @@ def show_status():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Job Scraper v2")
     parser.add_argument("--setup", action="store_true", help="Run setup wizard")
-    parser.add_argument("--test-email", action="store_true", help="Send test email")
     parser.add_argument("--reset", action="store_true", help="Clear seen jobs")
     parser.add_argument("--list", action="store_true", help="List all configured sites")
     parser.add_argument("--status", action="store_true", help="Show failed/empty sites from last run")
@@ -2358,8 +1744,6 @@ if __name__ == "__main__":
 
     if args.setup:
         setup_wizard()
-    elif args.test_email:
-        test_email()
     elif args.reset:
         if SEEN_JOBS_FILE.exists():
             SEEN_JOBS_FILE.unlink()

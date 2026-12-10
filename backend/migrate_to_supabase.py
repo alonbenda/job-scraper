@@ -4,6 +4,7 @@ Run this once to populate the database.
 
 Usage:
     python migrate_to_supabase.py
+    python migrate_to_supabase.py --keywords-for you@example.com   # ONLY assigns/uploads that account's keyword lists
 
 Requires environment variables:
     SUPABASE_URL - your Supabase project URL
@@ -127,7 +128,44 @@ def migrate_seen_jobs():
         print("  ❌ Failed to upload jobs.")
 
 
+def migrate_keywords(owner_email: str):
+    """
+    Give the account `owner_email` the keyword lists. Any existing keyword rows
+    with no owner (from before accounts had their own) are assigned to it; if it
+    still has none, config.json's lists are uploaded. Nobody else gets defaults.
+    """
+    resp = requests.get(f"{SUPABASE_URL}/auth/v1/admin/users", headers=HEADERS, params={"per_page": 1000})
+    resp.raise_for_status()
+    owner = next((u for u in resp.json().get("users", [])
+                  if (u.get("email") or "").lower() == owner_email.lower()), None)
+    if not owner:
+        print(f"  ❌ No Supabase user with email {owner_email} — create the account in the dashboard first.")
+        return
+    uid = owner["id"]
+    resp = requests.patch(f"{SUPABASE_URL}/rest/v1/keywords", headers={**HEADERS, "Prefer": "return=representation"},
+                          params={"user_id": "is.null"}, json={"user_id": uid})
+    resp.raise_for_status()
+    moved = len(resp.json())
+    resp = requests.get(f"{SUPABASE_URL}/rest/v1/keywords", headers=HEADERS,
+                        params={"select": "id", "user_id": f"eq.{uid}", "limit": "1"})
+    resp.raise_for_status()
+    if resp.json():
+        print(f"  ✅ {moved} existing keyword(s) assigned to {owner_email}." if moved else "  ℹ️ That account already has keywords — nothing to do.")
+        return
+    config_path = os.path.join(os.path.dirname(__file__), "config.json")
+    with open(config_path, "r", encoding="utf-8") as f:
+        config = json.load(f)
+    lists = {"role": "role_keywords", "field": "field_keywords", "exclude": "exclude_keywords", "location": "location_filter"}
+    rows = [{"user_id": uid, "kind": kind, "keyword": kw.strip().lower()}
+            for kind, key in lists.items() for kw in config.get(key, []) if kw.strip()]
+    if supabase_upsert("keywords", rows):
+        print(f"  ✅ {len(rows)} keywords from config.json uploaded for {owner_email}.")
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 2 and sys.argv[1] == "--keywords-for":
+        migrate_keywords(sys.argv[2])
+        sys.exit(0)
     print("🚀 Migrating data to Supabase...")
     print(f"   URL: {SUPABASE_URL}")
     print()

@@ -950,10 +950,9 @@ def test_run_scraper_end_to_end_with_fake_sources(monkeypatch):
     cfg = {"role_keywords": ["junior", "intern"], "field_keywords": ["engineer", "software"],
            "exclude_keywords": ["senior"], "location_filter": ["israel", "tel aviv", "haifa"]}
     monkeypatch.setattr(job_scraper, "load_config", lambda: cfg)
+    monkeypatch.setattr(job_scraper, "apply_db_keywords", lambda c: c)
     monkeypatch.setattr(job_scraper, "get_store", lambda c: store)
     monkeypatch.setattr(job_scraper, "scrape_site", lambda entry, c: [dict(j) for j in sources[entry["name"]]])
-    monkeypatch.setattr(job_scraper, "load_cv_skills", lambda c: {})
-    monkeypatch.setattr(job_scraper, "send_email", lambda *a, **k: None)
     monkeypatch.setattr(job_scraper, "time", type("T", (), {"sleep": staticmethod(lambda s: None), "time": staticmethod(__import__("time").time)}))
 
     new = job_scraper.run_scraper()
@@ -978,33 +977,6 @@ def test_categorize_job_maybe():
     assert _categorize_job({"category": "junior", "matched_roles": []}) == "junior"
     assert _categorize_job({"matched_roles": ["intern"]}) == "student"
 
-
-def test_dismiss_job_patches_dismissed_flag(monkeypatch):
-    captured = {}
-    def _fake_patch(url, headers=None, params=None, json=None, **k):
-        captured.update(url=url, params=params, json=json)
-        return _FakeResponse({}, status_code=204)
-    monkeypatch.setattr(db.requests, "patch", _fake_patch)
-    assert db.dismiss_job("abc123") is True
-    assert captured["params"] == {"id": "eq.abc123"}
-    assert captured["json"] == {"dismissed": True}
-
-def test_dismiss_job_returns_false_on_error(monkeypatch):
-    def _raise(*a, **k):
-        raise ConnectionError("boom")
-    monkeypatch.setattr(db.requests, "patch", _raise)
-    assert db.dismiss_job("abc123") is False
-
-def test_get_jobs_falls_back_when_dismissed_column_missing(monkeypatch):
-    calls = []
-    def _fake_get(url, headers=None, params=None, **k):
-        calls.append(params)
-        if "or" in params:
-            return _FakeResponse([], status_code=400)
-        return _FakeResponse([{"id": "1"}])
-    monkeypatch.setattr(db.requests, "get", _fake_get)
-    assert db.get_jobs() == [{"id": "1"}]
-    assert "or" in calls[0] and "or" not in calls[1]
 
 def test_save_new_jobs_includes_category_only_when_set(monkeypatch):
     sent = []
@@ -1433,7 +1405,7 @@ def test_salesforce_description_falls_back_to_selenium(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Dashboard-managed keywords (db.keywords overlay onto config.json)
+# Per-user keywords combined for the scraper (db.keywords -> config overlay)
 # ---------------------------------------------------------------------------
 
 import job_scraper as _js
@@ -1444,33 +1416,41 @@ def _cfg():
             "exclude_keywords": ["senior"], "location_filter": ["israel"]}
 
 
-def test_apply_db_keywords_overlays_when_table_populated(monkeypatch):
+def _rows(user, **kinds):
+    return [{"user_id": user, "kind": k, "keyword": kw} for k, kws in kinds.items() for kw in kws]
+
+
+def test_combine_keyword_rows_unions_users_and_intersects_excludes():
+    rows = (_rows("a", role=["intern"], field=["software"], exclude=["senior", "lead"], location=["haifa"])
+            + _rows("b", role=["student"], field=["data"], exclude=["senior"], location=["israel"])
+            + _rows(None, role=["orphan"], field=["orphan"]))  # rows without an owner are ignored
+    c = db.combine_keyword_rows(rows)
+    assert c["role"] == ["intern", "student"]
+    assert c["field"] == ["data", "software"]
+    assert c["exclude"] == ["senior"]
+    assert c["location"] == ["haifa", "israel"]
+
+
+def test_combine_keyword_rows_user_without_excludes_disables_exclude_pruning():
+    rows = (_rows("a", role=["intern"], field=["x"], exclude=["senior"])
+            + _rows("b", role=["intern"], field=["x"]))
+    assert db.combine_keyword_rows(rows)["exclude"] == []
+
+
+def test_combine_keyword_rows_empty_or_unusable():
+    assert db.combine_keyword_rows(_rows(None, role=["r"], field=["f"])) is None
+    assert db.combine_keyword_rows([]) is None
+    assert db.combine_keyword_rows(_rows("a", exclude=["senior"])) is None  # no role/field -> unusable
+
+
+def test_apply_db_keywords_overlays_and_falls_back(monkeypatch):
     monkeypatch.setattr(_js.db, "is_configured", lambda: True)
-    monkeypatch.setattr(_js.db, "get_keywords", lambda: {
-        "role": ["student"], "field": ["data"], "exclude": [], "location": ["haifa"]})
+    monkeypatch.setattr(_js.db, "get_keyword_rows", lambda: _rows("a", role=["student"], field=["data"], location=["haifa"]))
     cfg = _js.apply_db_keywords(_cfg())
-    assert cfg["role_keywords"] == ["student"]
-    assert cfg["exclude_keywords"] == []  # deliberately emptied kind stays empty
-    assert cfg["location_filter"] == ["haifa"]
-
-
-def test_apply_db_keywords_falls_back_to_config(monkeypatch):
-    monkeypatch.setattr(_js.db, "is_configured", lambda: True)
-    for result in (None, {"role": [], "field": [], "exclude": [], "location": []}):
-        monkeypatch.setattr(_js.db, "get_keywords", lambda r=result: r)
+    assert cfg["role_keywords"] == ["student"] and cfg["location_filter"] == ["haifa"]
+    assert cfg["exclude_keywords"] == []
+    for rows in (None, []):
+        monkeypatch.setattr(_js.db, "get_keyword_rows", lambda r=rows: r)
         assert _js.apply_db_keywords(_cfg()) == _cfg()
     monkeypatch.setattr(_js.db, "is_configured", lambda: False)
     assert _js.apply_db_keywords(_cfg()) == _cfg()
-
-
-def test_keywords_api_seeds_empty_table(monkeypatch):
-    import dashboard
-    state = {"rows": {"role": [], "field": [], "exclude": [], "location": []}}
-    monkeypatch.setattr(dashboard.db, "get_keywords", lambda: state["rows"])
-    def seed(defaults):
-        state["rows"] = {k: list(v) for k, v in defaults.items()}
-        return True
-    monkeypatch.setattr(dashboard.db, "seed_keywords", seed)
-    monkeypatch.setattr(dashboard.js, "load_config", _cfg)
-    data = dashboard.app.test_client().get("/api/keywords").get_json()
-    assert data["ok"] and data["keywords"]["role"] == ["intern"]

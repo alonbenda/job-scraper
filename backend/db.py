@@ -218,9 +218,6 @@ def save_new_jobs(jobs: list[dict]):
                 "link": job.get("link", ""),
                 "location": job.get("location", ""),
                 "posted_date": job.get("posted_date", ""),
-                "fit_score": job.get("fit_score", -1),
-                "matched_skills": job.get("matched_skills", []),
-                "missing_skills": job.get("missing_skills", []),
                 "matched_roles": job.get("matched_roles", []),
                 "matched_fields": job.get("matched_fields", []),
                 "new_company": job.get("new_company", False),
@@ -342,99 +339,6 @@ def delete_stale_jobs(keep_ids: set, max_age_days: int = 30):
 # Dashboard operations
 # ---------------------------------------------------------------------------
 
-def get_jobs(limit: int = 300) -> list[dict]:
-    """Fetch jobs for the dashboard, newest first (dismissed ones excluded)."""
-    try:
-        params = {"select": "*", "order": "first_seen.desc", "limit": limit}
-        resp = requests.get(
-            f"{SUPABASE_URL}/rest/v1/jobs",
-            headers=_headers(),
-            params={**params, "or": "(dismissed.is.null,dismissed.eq.false)"},
-        )
-        if not resp.ok:
-            # 'dismissed' column not migrated yet — show everything
-            resp = requests.get(f"{SUPABASE_URL}/rest/v1/jobs", headers=_headers(), params=params)
-        resp.raise_for_status()
-        return resp.json()
-    except Exception as e:
-        logger.error(f"DB: Failed to fetch jobs: {e}")
-        return []
-
-
-def get_sites_status() -> list[dict]:
-    """Fetch site statuses for the dashboard."""
-    try:
-        base_cols = "name,url,source,last_scraped,last_status,job_count"
-        resp = None
-        # Try with the drop-tracking columns first; fall back if the migration isn't applied.
-        for cols in (base_cols + ",drop_baseline,drop_since", base_cols):
-            resp = requests.get(
-                f"{SUPABASE_URL}/rest/v1/sites",
-                headers=_headers(),
-                params={"select": cols, "order": "name.asc", "limit": 1000},
-            )
-            if resp.ok:
-                break
-        resp.raise_for_status()
-        return resp.json()
-    except Exception as e:
-        logger.error(f"DB: Failed to fetch site statuses: {e}")
-        return []
-
-
-def get_last_viewed() -> str | None:
-    """Fetch the timestamp the dashboard was last viewed."""
-    try:
-        resp = requests.get(
-            f"{SUPABASE_URL}/rest/v1/ui_state",
-            headers=_headers(),
-            params={"select": "last_viewed_at", "id": "eq.1"},
-        )
-        resp.raise_for_status()
-        rows = resp.json()
-        return rows[0]["last_viewed_at"] if rows else None
-    except Exception as e:
-        logger.error(f"DB: Failed to fetch last_viewed_at: {e}")
-        return None
-
-
-def set_last_viewed():
-    """
-    Mark the dashboard as viewed. Anchored to (now - NEW_BADGE_GRACE), not to
-    when any one tab/session started — a job stays NEW for that long after
-    being found, consistently across however many tabs are open, instead of
-    every refresh resetting the clock for all of them.
-    """
-    try:
-        cutoff = (datetime.now(timezone.utc) - NEW_BADGE_GRACE).isoformat()
-        requests.post(
-            f"{SUPABASE_URL}/rest/v1/ui_state",
-            headers=_headers(prefer="resolution=merge-duplicates"),
-            json={"id": 1, "last_viewed_at": cutoff},
-        )
-    except Exception:
-        pass  # Non-critical, don't crash the dashboard
-
-
-def dismiss_job(job_id: str) -> bool:
-    """
-    Hide a job from the dashboard. A soft delete on purpose: removing the row
-    would drop its ID from the seen set and the scraper would re-add the job
-    as new on the next run.
-    """
-    try:
-        resp = requests.patch(
-            f"{SUPABASE_URL}/rest/v1/jobs",
-            headers=_headers(),
-            params={"id": f"eq.{job_id}"},
-            json={"dismissed": True},
-        )
-        return resp.ok
-    except Exception as e:
-        logger.error(f"DB: Failed to dismiss job {job_id}: {e}")
-        return False
-
-
 def update_job(job_id: str, fields: dict) -> bool:
     """Patch columns on one stored job. Returns True on success."""
     try:
@@ -466,113 +370,57 @@ def get_unclassified_jobs(limit: int = 5000, include_maybe: bool = False) -> lis
     return [r for r in resp.json() if not r.get("matched_roles")]
 
 
-def mark_job_clicked(job_id: str):
-    """Record that the user clicked through to a job's listing."""
-    try:
-        requests.patch(
-            f"{SUPABASE_URL}/rest/v1/jobs",
-            headers=_headers(),
-            params={"id": f"eq.{job_id}"},
-            json={"clicked_at": datetime.now(timezone.utc).isoformat()},
-        )
-    except Exception:
-        pass  # Non-critical, don't crash the dashboard
-
-
 # ---------------------------------------------------------------------------
-# Filter keywords (editable from the dashboard)
+# Filter keywords (per user — edited in the web dashboard, see schema.sql)
 #
-# Table (run once in the Supabase SQL editor):
-#   create table keywords (
-#     id bigserial primary key,
-#     kind text not null check (kind in ('role','field','exclude','location')),
-#     keyword text not null,
-#     unique (kind, keyword)
-#   );
+# `keywords` rows belong to a user (user_id). The scraper (service key, bypasses
+# RLS) reads everyone's to decide which jobs are worth storing; each user's own
+# keywords then filter the jobs they see (my_jobs() in schema.sql).
 # ---------------------------------------------------------------------------
 
 KEYWORD_KINDS = ("role", "field", "exclude", "location")
 
 
-def get_keywords() -> dict | None:
-    """
-    Fetch all filter keywords as {kind: [keyword, ...]}. Returns None when the
-    table is unreachable/missing (callers then fall back to config.json) and an
-    all-empty dict when the table exists but has no rows yet.
-    """
+def get_keyword_rows() -> list[dict] | None:
+    """All keyword rows [{user_id, kind, keyword}], or None if the table is unreachable."""
+    rows: list[dict] = []
+    page = 1000  # PostgREST's default max rows per response
     try:
-        resp = requests.get(
-            f"{SUPABASE_URL}/rest/v1/keywords",
-            headers=_headers(),
-            params={"select": "kind,keyword", "order": "id.asc", "limit": "5000"},
-            timeout=30,
-        )
-        resp.raise_for_status()
-        out = {k: [] for k in KEYWORD_KINDS}
-        for row in resp.json():
-            if row.get("kind") in out:
-                out[row["kind"]].append(row["keyword"])
-        return out
+        while True:
+            resp = requests.get(
+                f"{SUPABASE_URL}/rest/v1/keywords",
+                headers=_headers(),
+                params={"select": "user_id,kind,keyword", "order": "id.asc",
+                        "limit": str(page), "offset": str(len(rows))},
+                timeout=30,
+            )
+            resp.raise_for_status()
+            batch = resp.json()
+            rows.extend(batch)
+            if len(batch) < page:
+                return rows
     except Exception as e:
         logger.error(f"DB: Failed to fetch keywords: {e}")
         return None
 
 
-def add_keyword(kind: str, keyword: str) -> bool:
-    """Add a keyword (idempotent — an existing (kind, keyword) is left alone)."""
-    if kind not in KEYWORD_KINDS or not keyword.strip():
-        return False
-    try:
-        resp = requests.post(
-            f"{SUPABASE_URL}/rest/v1/keywords",
-            headers=_headers(prefer="resolution=ignore-duplicates"),
-            params={"on_conflict": "kind,keyword"},
-            json={"kind": kind, "keyword": keyword.strip().lower()},
-            timeout=30,
-        )
-        resp.raise_for_status()
-        return True
-    except Exception as e:
-        logger.error(f"DB: Failed to add keyword {kind}/{keyword}: {e}")
-        return False
-
-
-def delete_keyword(kind: str, keyword: str) -> bool:
-    """Delete one keyword."""
-    if kind not in KEYWORD_KINDS:
-        return False
-    try:
-        resp = requests.delete(
-            f"{SUPABASE_URL}/rest/v1/keywords",
-            headers=_headers(),
-            params={"kind": f"eq.{kind}", "keyword": f"eq.{keyword.strip().lower()}"},
-            timeout=30,
-        )
-        resp.raise_for_status()
-        return True
-    except Exception as e:
-        logger.error(f"DB: Failed to delete keyword {kind}/{keyword}: {e}")
-        return False
-
-
-def seed_keywords(defaults: dict) -> bool:
-    """Bulk-insert {kind: [keywords]} (used once to import config.json's lists)."""
-    rows = [
-        {"kind": k, "keyword": kw.strip().lower()}
-        for k in KEYWORD_KINDS for kw in defaults.get(k, []) if kw.strip()
-    ]
-    if not rows:
-        return True
-    try:
-        resp = requests.post(
-            f"{SUPABASE_URL}/rest/v1/keywords",
-            headers=_headers(prefer="resolution=ignore-duplicates"),
-            params={"on_conflict": "kind,keyword"},
-            json=rows,
-            timeout=60,
-        )
-        resp.raise_for_status()
-        return True
-    except Exception as e:
-        logger.error(f"DB: Failed to seed keywords: {e}")
-        return False
+def combine_keyword_rows(rows: list[dict]) -> dict | None:
+    """
+    Merge every user's keywords into the one set the scraper filters by, so a
+    job is stored if it could match ANY user:
+      role / field / location -> union across users
+      exclude                 -> intersection (only drop what everyone excludes;
+                                 each user's own excludes apply in their my_jobs() view)
+    Users without any role/field keyword don't constrain anything. Returns None
+    when there is nothing to go on (caller falls back to config.json).
+    """
+    by_user: dict = {}
+    for r in rows:
+        if r.get("kind") in KEYWORD_KINDS and r.get("user_id") is not None:
+            by_user.setdefault(r["user_id"], {k: set() for k in KEYWORD_KINDS})[r["kind"]].add(r["keyword"])
+    sets = [u for u in by_user.values() if u["role"] or u["field"]]
+    if not sets:
+        return None
+    out = {k: sorted(set().union(*(s[k] for s in sets))) for k in ("role", "field", "location")}
+    out["exclude"] = sorted(set.intersection(*(s["exclude"] for s in sets)))
+    return out

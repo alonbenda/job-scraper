@@ -132,6 +132,9 @@
     border-radius: 6px; font-size: 14px; cursor: pointer;
   }
   #loginScreen button:hover { background: #1d4ed8; }
+  #loginScreen button.secondary { margin-top: 8px; background: #f8fafc; color: #2563eb; border: 1px solid var(--border); }
+  #loginScreen button.secondary:hover { background: #eff6ff; }
+  #loginInfo { color: #166534; font-size: 13px; margin-top: 10px; }
   #loginError { color: #991b1b; font-size: 13px; margin-top: 10px; min-height: 18px; }
   #dashboard { display: none; }
 </style>
@@ -144,7 +147,9 @@
     <input type="email" id="loginEmail" placeholder="Email" required autocomplete="username">
     <input type="password" id="loginPassword" placeholder="Password" required autocomplete="current-password">
     <button type="submit">Log in</button>
+    <button type="button" id="signupBtn" class="secondary">Create account</button>
     <div id="loginError"></div>
+    <div id="loginInfo"></div>
   </form>
 </div>
 
@@ -168,7 +173,7 @@
 
   <details class="card kw-card" id="kwCard">
     <summary>🔎 Filter keywords</summary>
-    <div class="kw-note">Changes are saved to Supabase and apply from the next scraper run. Keywords match whole words in the job title, case-insensitive.</div>
+    <div class="kw-note">These are your own filters; the list is filtered on the server by them. Jobs for a newly added keyword that the scraper has not stored yet appear after its next run. Keywords match whole words in the job title.</div>
     <div id="kwBody"></div>
   </details>
 
@@ -195,7 +200,6 @@
       </select>
       <select id="sortBy">
         <option value="newest">Sort: Newest first</option>
-        <option value="fit">Sort: CV Fit</option>
         <option value="company">Sort: Company A-Z</option>
       </select>
     </div>
@@ -207,7 +211,6 @@
         <tr>
           <th>Job Title</th>
           <th>Company</th>
-          <th>CV Fit</th>
           <th>Posted</th>
           <th>Keywords</th>
           <th>Link</th>
@@ -215,7 +218,7 @@
       </thead>
       <tbody id="jobsBody"></tbody>
     </table>
-    <div class="empty-msg" id="emptyMsg" style="display:none;">No jobs match your filters.</div>
+    <div class="empty-msg" id="emptyMsg" style="display:none;">No jobs match your filters. Add role and field keywords in "Filter keywords" above.</div>
   </div>
 </div>
 
@@ -230,8 +233,10 @@ const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
 
 const NEW_BADGE_GRACE_MS = 2 * 60 * 1000; // jobs stay NEW for ~2 min after being found (see markViewed)
 
-let allJobs = [];
+let allJobs = [];      // jobs the server's my_jobs() returns for THIS user's keywords
+let userKeywords = { role: [], field: [], exclude: [], location: [] };
 let lastViewedAt = null;
+let setupDone = false;
 let sites = [];
 
 // -- auth --
@@ -251,10 +256,18 @@ function clearTokens() {
   localStorage.removeItem('sb_refresh_token');
 }
 
+function resetUserData() {
+  setupDone = false;
+  allJobs = []; lastViewedAt = null;
+  userKeywords = { role: [], field: [], exclude: [], location: [] };
+  document.getElementById('kwCard').open = false;
+}
+
 function showLogin(message) {
   document.getElementById('dashboard').style.display = 'none';
   document.getElementById('loginScreen').style.display = 'block';
   document.getElementById('loginError').textContent = message || '';
+  document.getElementById('loginInfo').textContent = '';
   if (autoRefreshTimer) clearInterval(autoRefreshTimer);
 }
 
@@ -272,6 +285,28 @@ async function login(email, password) {
   if (!resp.ok) throw new Error('Invalid email or password');
   const data = await resp.json();
   setTokens(data.access_token, data.refresh_token);
+}
+
+async function signUp(email, password) {
+  const resp = await fetch(`${SUPABASE_URL}/auth/v1/signup`, {
+    method: 'POST',
+    headers: { 'apikey': SUPABASE_ANON_KEY, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, password }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.msg || data.error_description || data.message || 'Could not create the account');
+  if (data.access_token) {          // email confirmation is off: signed in right away
+    setTokens(data.access_token, data.refresh_token);
+    return 'signed-in';
+  }
+  return 'confirm';                 // email confirmation is on: wait for the link
+}
+
+function currentUserId() {
+  try {
+    const payload = getTokens().access.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    return JSON.parse(atob(payload)).sub;
+  } catch { return null; }
 }
 
 async function refreshSession() {
@@ -317,18 +352,6 @@ async function supaFetch(path, options = {}) {
 }
 
 // -- rendering (same logic as the local dashboard) --
-
-function scoreBadge(score) {
-  if (score === undefined || score === null || score < 0) {
-    return '<span class="badge" style="background:#f3f4f6;color:#6b7280;">N/A</span>';
-  }
-  let color, bg;
-  if (score >= 75) { color = '#166534'; bg = '#dcfce7'; }
-  else if (score >= 50) { color = '#854d0e'; bg = '#fef9c3'; }
-  else if (score >= 25) { color = '#9a3412'; bg = '#ffedd5'; }
-  else { color = '#991b1b'; bg = '#fee2e2'; }
-  return `<span class="badge" style="background:${bg};color:${color};">${score}%</span>`;
-}
 
 function categorize(job) {
   if (job.category === 'maybe') return 'maybe';
@@ -409,7 +432,6 @@ function renderJobs() {
   });
 
   jobs = jobs.slice().sort((a, b) => {
-    if (sortBy === 'fit') return (b.fit_score ?? -1) - (a.fit_score ?? -1);
     if (sortBy === 'company') return (a.company || '').localeCompare(b.company || '');
     return new Date(b.first_seen) - new Date(a.first_seen);
   });
@@ -431,7 +453,6 @@ function renderJobs() {
       <tr class="${rowClasses}" ${rowTitle}>
         <td data-label="Title">${isNew(j) ? '<span class="new-badge">NEW</span>' : ''}${j.title}</td>
         <td data-label="Company"><span class="cat-badge ${cat}">${catLabel}</span>${j.new_company ? '🆕 ' : ''}${j.company || ''}</td>
-        <td data-label="CV Fit">${scoreBadge(j.fit_score)}</td>
         <td data-label="Posted">${j.posted_date || '—'}</td>
         <td data-label="Keywords">${roles}${fields}</td>
         <td data-label="Link">${link}<button class="dismiss" data-job-id="${j.id}" title="Remove this job from the dashboard">✕</button></td>
@@ -447,17 +468,23 @@ function renderJobs() {
 
 // Soft delete (dismissed=true), not a DELETE: the scraper must still see the job
 // as "already seen", otherwise it would re-add it as new on the next run.
+// Per-user state in user_jobs (upsert on (user_id, job_id)); the shared jobs table is never modified.
+async function saveUserJob(jobId, fields) {
+  const resp = await supaFetch('/rest/v1/user_jobs?on_conflict=user_id,job_id', {
+    method: 'POST',
+    headers: { 'Prefer': 'resolution=merge-duplicates' },
+    body: JSON.stringify({ job_id: jobId, ...fields }),
+  });
+  if (!resp.ok) throw new Error('save failed');
+}
+
 async function dismissJob(jobId) {
   try {
-    const resp = await supaFetch(`/rest/v1/jobs?id=eq.${jobId}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ dismissed: true }),
-    });
-    if (!resp.ok) throw new Error('dismiss failed');
+    await saveUserJob(jobId, { dismissed: true });
     allJobs = allJobs.filter(j => j.id !== jobId);
     renderJobs();
   } catch {
-    alert('Could not remove the job — is the "dismissed" column added in Supabase?');
+    alert('Could not remove the job — has backend/schema.sql been run in Supabase?');
   }
 }
 
@@ -468,10 +495,7 @@ async function markClicked(jobId) {
     renderJobs();
   }
   try {
-    await supaFetch(`/rest/v1/jobs?id=eq.${jobId}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ clicked_at: new Date().toISOString() }),
-    });
+    await saveUserJob(jobId, { clicked_at: new Date().toISOString() });
   } catch {
     // best-effort — the link already opened via target="_blank" regardless
   }
@@ -480,13 +504,13 @@ async function markClicked(jobId) {
 // -- data loading (direct Supabase REST, same shape db.py's functions return) --
 
 async function loadJobs() {
-  const jobsQuery = '/rest/v1/jobs?select=*&order=first_seen.desc&limit=300';
-  let resp = await supaFetch(`${jobsQuery}&or=(dismissed.is.null,dismissed.eq.false)`);
-  if (!resp.ok) resp = await supaFetch(jobsQuery);  // 'dismissed' column not migrated yet
+  // Filtering happens in Postgres (my_jobs(), see backend/schema.sql) using this user's keywords
+  const resp = await supaFetch('/rest/v1/rpc/my_jobs', { method: 'POST', body: JSON.stringify({ p_limit: 3000 }) });
+  if (!resp.ok) throw new Error('my_jobs failed: ' + resp.status);
   allJobs = await resp.json();
-  const uvResp = await supaFetch('/rest/v1/ui_state?select=last_viewed_at&id=eq.1');
-  const uvRows = await uvResp.json();
-  lastViewedAt = uvRows[0]?.last_viewed_at || null;
+  const stResp = await supaFetch('/rest/v1/user_state?select=last_viewed_at');
+  const st = stResp.ok ? await stResp.json() : [];
+  lastViewedAt = st[0]?.last_viewed_at || null;
   renderJobs();
 }
 
@@ -506,12 +530,11 @@ async function markViewed() {
   // to "session start" instead would let one tab's refresh reset the clock
   // for every other tab/device sharing this same row.
   //
-  // A plain update, not an upsert: the row always exists (created during setup),
-  // and RLS only grants this role UPDATE on ui_state, not INSERT — a
-  // merge-duplicates POST silently fails here even though the row is already there.
+  // Upsert into this user's own user_state row (created on first login).
   const cutoff = new Date(Date.now() - NEW_BADGE_GRACE_MS).toISOString();
-  const resp = await supaFetch('/rest/v1/ui_state?id=eq.1', {
-    method: 'PATCH',
+  const resp = await supaFetch('/rest/v1/user_state?on_conflict=user_id', {
+    method: 'POST',
+    headers: { 'Prefer': 'resolution=merge-duplicates' },
     body: JSON.stringify({ last_viewed_at: cutoff }),
   });
   if (!resp.ok) {
@@ -530,19 +553,26 @@ function escAttr(s) {
   return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
 }
 
+async function fetchOwnKeywords() {
+  const uid = currentUserId();
+  const resp = await supaFetch(`/rest/v1/keywords?select=kind,keyword&user_id=eq.${uid}&order=id.asc&limit=1000`);
+  if (!resp.ok) throw new Error(resp.status);
+  const kws = { role: [], field: [], exclude: [], location: [] };
+  for (const r of await resp.json()) if (kws[r.kind]) kws[r.kind].push(r.keyword);
+  userKeywords = kws;
+}
+
+async function ensureUserSetup() {
+  if (setupDone) return;
+  await fetchOwnKeywords();
+  setupDone = true;
+}
+
 async function loadKeywords() {
   const body = document.getElementById('kwBody');
   try {
-    const resp = await supaFetch('/rest/v1/keywords?select=kind,keyword&order=id.asc&limit=5000');
-    if (!resp.ok) throw new Error(resp.status);
-    const kws = { role: [], field: [], exclude: [], location: [] };
-    for (const r of await resp.json()) if (kws[r.kind]) kws[r.kind].push(r.keyword);
-    if (!Object.values(kws).some(l => l.length)) {
-      // An almost-empty table would override config.json's lists, so don't allow
-      // adding here until the local dashboard has imported them once.
-      body.textContent = 'The keywords table is empty (the scraper is using config.json). Open the local dashboard once to import the current lists, then edit them here.';
-      return;
-    }
+    await fetchOwnKeywords();
+    const kws = userKeywords;
     body.innerHTML = KW_GROUPS.map(([kind, title, hint]) => `
       <div class="kw-group">
         <h3>${title} (${kws[kind].length})</h3>
@@ -556,12 +586,12 @@ async function loadKeywords() {
         </form>
       </div>`).join('');
   } catch (e) {
-    body.textContent = 'Could not load keywords — is the "keywords" table created, with RLS policies for logged-in users?';
+    body.textContent = 'Could not load keywords — has backend/schema.sql been run in Supabase?';
   }
 }
 
 async function addKeyword(kind, keyword) {
-  return supaFetch('/rest/v1/keywords?on_conflict=kind,keyword', {
+  return supaFetch('/rest/v1/keywords?on_conflict=user_id,kind,keyword', {
     method: 'POST',
     headers: { 'Prefer': 'resolution=ignore-duplicates' },
     body: JSON.stringify({ kind, keyword: keyword.trim().toLowerCase() }),
@@ -569,7 +599,7 @@ async function addKeyword(kind, keyword) {
 }
 
 async function deleteKeyword(kind, keyword) {
-  return supaFetch(`/rest/v1/keywords?kind=eq.${encodeURIComponent(kind)}&keyword=eq.${encodeURIComponent(keyword.trim().toLowerCase())}`, {
+  return supaFetch(`/rest/v1/keywords?user_id=eq.${currentUserId()}&kind=eq.${encodeURIComponent(kind)}&keyword=eq.${encodeURIComponent(keyword.trim().toLowerCase())}`, {
     method: 'DELETE',
   });
 }
@@ -580,6 +610,7 @@ async function kwAction(fn) {
     if (!resp.ok) alert('Saving the keyword failed.');
   } catch { /* session expired — supaFetch showed the login screen */ }
   await loadKeywords();
+  await loadJobs();   // the server re-filters the list with the new keywords
 }
 
 document.getElementById('kwBody').addEventListener('click', e => {
@@ -596,6 +627,7 @@ document.getElementById('kwCard').addEventListener('toggle', e => {
 });
 
 async function refreshAll() {
+  await ensureUserSetup();
   await Promise.all([loadJobs(), loadSites()]);
   document.getElementById('lastRefreshed').textContent = 'Last refreshed: ' + new Date().toLocaleTimeString();
   try {
@@ -622,11 +654,13 @@ document.getElementById('sortBy').onchange = renderJobs;
 
 document.getElementById('logoutBtn').onclick = () => {
   clearTokens();
+  resetUserData();
   showLogin();
 };
 
 document.getElementById('loginForm').onsubmit = async (e) => {
   e.preventDefault();
+  resetUserData();
   const email = document.getElementById('loginEmail').value.trim();
   const password = document.getElementById('loginPassword').value;
   document.getElementById('loginError').textContent = '';
@@ -637,6 +671,26 @@ document.getElementById('loginForm').onsubmit = async (e) => {
     scheduleAutoRefresh();
   } catch (err) {
     document.getElementById('loginError').textContent = err.message || 'Login failed';
+  }
+};
+
+document.getElementById('signupBtn').onclick = async () => {
+  const email = document.getElementById('loginEmail').value.trim();
+  const password = document.getElementById('loginPassword').value;
+  const err = document.getElementById('loginError'), info = document.getElementById('loginInfo');
+  err.textContent = ''; info.textContent = '';
+  if (!email || password.length < 6) { err.textContent = 'Enter an email and a password of at least 6 characters.'; return; }
+  try {
+    resetUserData();
+    if (await signUp(email, password) === 'signed-in') {
+      showDashboard();
+      await refreshAll();
+      scheduleAutoRefresh();
+    } else {
+      info.textContent = 'Account created — check your email for the confirmation link, then log in.';
+    }
+  } catch (e) {
+    err.textContent = e.message || 'Could not create the account';
   }
 };
 
