@@ -19,8 +19,8 @@ from job_scraper import (
     matches_exclude,
     matches_job,
     matches_candidate,
-    classify_by_description,
-    _categorize_job,
+    classify_job,
+    level_from_title,
     matches_location,
     job_id,
     canonical_link,
@@ -546,62 +546,103 @@ def test_candidate_needs_field_but_no_role_and_no_exclude():
     assert matches_candidate("Senior Software Engineer", roles, fields, excl) == []
     assert matches_candidate("Account Manager", roles, fields, excl) == []
 
-def test_classify_rejects_three_plus_years():
-    assert classify_by_description("Requires 5+ years of experience in backend") == "reject"
-    assert classify_by_description("3-5 years experience with Python") == "reject"
+def _years(text):
+    info = classify_job("Software Engineer", text)
+    return info["min_years"], info["max_years"]
 
-def test_classify_junior_by_years():
-    assert classify_by_description("0-2 years of experience") == "junior"
-    assert classify_by_description("1+ years of relevant experience") == "junior"
 
-def test_classify_range_must_top_out_at_three_to_be_junior():
-    assert classify_by_description("0-3 years of relevant experience") == "junior"
-    assert classify_by_description("1-3 years of experience") == "junior"
-    assert classify_by_description("0-5 years of experience") == "maybe"
+def test_years_range_from_description():
+    assert _years("2-4 years of experience in DevOps") == (2, 4)
+    assert _years("2\u20134 years of experience in DevOps") == (2, 4)  # en dash
+    assert _years("0-2 years of experience") == (0, 2)
+    assert _years("1 to 3 years of experience") == (1, 3)
 
-def test_classify_rejects_two_plus_years():
-    assert classify_by_description("2+ years of experience") == "reject"
-    assert classify_by_description("2 years of relevant experience") == "reject"
-    assert classify_by_description("2-4 years of experience in DevOps") == "reject"
-    assert classify_by_description("2–4 years of experience in DevOps") == "reject"  # en dash
-    assert classify_by_description("שנתיים ניסיון בפיתוח") == "reject"
 
-def test_classify_years_with_experience_far_after_the_number():
+def test_years_open_ended_and_single_numbers_have_no_upper_bound():
+    assert _years("Requires 5+ years of experience in backend") == (5, None)
+    assert _years("At least 1 year of experience") == (1, None)
+    assert _years("1+ years of relevant experience") == (1, None)
+    assert _years("שנתיים ניסיון בפיתוח") == (2, None)
+    assert _years("5 שנות ניסיון בפיתוח") == (5, None)
+    assert _years("3-5 שנות ניסיון") == (3, 5)
+
+
+def test_years_strictest_mention_wins():
+    assert _years("3-5 years of Python experience, 1 year of SQL experience") == (3, 5)
+    assert _years("3+ years of Python experience, 2-4 years of Java experience") == (3, None)
+    assert _years("3+ years of experience. 3-5 years of experience with Java") == (3, None)  # tie: the open-ended one
+
+
+def test_years_with_experience_far_after_the_number():
     text = "- 3+ years of non-internship professional software development experience - Bachelor's degree"
-    assert classify_by_description(text) == "reject"
+    assert _years(text) == (3, None)
 
-def test_classify_junior_by_phrase():
-    assert classify_by_description("Great for a recent graduate. Entry level role.") == "junior"
-    assert classify_by_description("מחפשים בוגרים טריים להצטרף לצוות") == "junior"
-    assert classify_by_description("ללא ניסיון קודם") == "junior"
 
-def test_classify_hebrew_degree_requirement_is_not_junior():
+def test_years_empty_when_nothing_is_said_or_not_about_experience():
+    assert _years("We build great products. Python, SQL.") == (None, None)
+    assert _years("") == (None, None)
+    assert _years("Founded 20 years ago, we build products.") == (None, None)
+    assert classify_job("Software Engineer", None)["min_years"] is None
+
+
+def test_level_from_title():
+    assert level_from_title("Software Engineering Intern") == "student"
+    assert level_from_title("סטודנט/ית לפיתוח תוכנה") == "student"
+    assert level_from_title("Junior Backend Developer") == "junior"
+    assert level_from_title("Jr. Developer") == "junior"
+    assert level_from_title("Graduate Software Engineer") == "junior"
+    assert level_from_title("Software Engineer I") == "junior"
+    assert level_from_title("Software Engineer II") == "mid"
+    assert level_from_title("Mid-Level Backend Engineer") == "mid"
+    assert level_from_title("Senior Software Engineer") == "senior"
+    assert level_from_title("Team Lead, Platform") == "senior"
+    assert level_from_title("Principal Engineer") == "senior"
+    assert level_from_title("Software Engineer III") == "senior"
+    assert level_from_title("מפתח/ת בכיר/ה") == "senior"
+    assert level_from_title("Software Engineer") == "unknown"
+    assert level_from_title("Internal Tools Engineer") == "unknown"   # "intern" must be a whole word
+    assert level_from_title("") == "unknown"
+
+
+def test_title_decides_level_over_the_description():
+    assert classify_job("Senior Developer", "Entry level role, no experience required")["level"] == "senior"
+    assert classify_job("Junior Developer", "You will work with principal engineers")["level"] == "junior"
+
+
+def test_level_from_description_phrases_when_title_is_silent():
+    assert classify_job("Software Engineer", "Great for a recent graduate. Entry level role.")["level"] == "junior"
+    assert classify_job("Software Engineer", "מחפשים בוגרים טריים להצטרף לצוות")["level"] == "junior"
+    assert classify_job("Software Engineer", "ללא ניסיון קודם")["level"] == "junior"
+    assert classify_job("Software Engineer", "A mid-level position on our platform team")["level"] == "mid"
+    assert classify_job("Software Engineer", "Software Engineer III responsibilities")["level"] == "senior"
+    assert classify_job("Software Engineer", "As a principal engineer you will own the design")["level"] == "senior"
+
+
+def test_level_unknown_when_nothing_decides():
+    assert classify_job("Software Engineer", "We build great products. Python, SQL.")["level"] == "unknown"
+    assert classify_job("Software Engineer", "")["level"] == "unknown"
+
+
+def test_level_hebrew_degree_requirement_is_not_junior():
     # "בוגר.ת תואר ראשון בהנדסת חשמל" is a standard requirement on senior roles too
-    assert classify_by_description("דרישות התפקיד: בוגר.ת תואר ראשון לפחות בהנדסת חשמל") == "maybe"
-    assert classify_by_description("בוגר/ת תואר ראשון בהנדסה") == "maybe"
+    assert classify_job("Engineer", "דרישות התפקיד: בוגר.ת תואר ראשון לפחות בהנדסת חשמל")["level"] == "unknown"
+    assert classify_job("Engineer", "בוגר/ת תואר ראשון בהנדסה")["level"] == "unknown"
 
-def test_classify_reject_beats_junior():
-    # Rules are ordered: a 5+ years requirement wins over a stray "graduate" phrase
-    assert classify_by_description("New grads welcome. 5+ years of experience required.") == "reject"
 
-def test_classify_senior_word_in_description_is_not_a_reject():
-    text = "Join our team and learn from our senior engineers. Entry level."
-    assert classify_by_description(text) == "junior"
+def test_level_description_mentions_of_leads_or_seniors_do_not_make_a_job_senior():
+    text = "Join our team and learn from our senior engineers. You will report to the team lead."
+    assert classify_job("Software Engineer", text)["level"] == "unknown"
 
-def test_classify_reject_on_lead_roles():
-    assert classify_by_description("You will act as the team lead for 4 developers") == "reject"
-    assert classify_by_description("Software Engineer III responsibilities") == "reject"
 
-def test_classify_maybe_when_nothing_decides():
-    assert classify_by_description("We build great products. Python, SQL.") == "maybe"
-    assert classify_by_description("") == "maybe"
+def test_level_years_do_not_decide_level_and_never_reject():
+    info = classify_job("Software Engineer", "New grads welcome. 5+ years of experience required.")
+    assert info == {"level": "junior", "min_years": 5, "max_years": None}   # contradictory text: the user's years filter decides
+    assert classify_job("Software Engineer", "8+ years of experience") == {"level": "unknown", "min_years": 8, "max_years": None}
 
-def test_classify_ignores_years_not_about_experience():
-    assert classify_by_description("Founded 20 years ago, we build products.") == "maybe"
 
-def test_classify_engineer_i_is_case_sensitive():
-    assert classify_by_description("Software Engineer I") == "junior"
-    assert classify_by_description("the engineer i spoke with") == "maybe"
+def test_engineer_i_is_case_sensitive():
+    assert classify_job("Software Engineer", "Software Engineer I")["level"] == "junior"
+    assert classify_job("Software Engineer", "the engineer i spoke with")["level"] == "unknown"
 
 def test_fetch_job_description_prefers_api_description():
     from job_scraper import fetch_job_description
@@ -632,7 +673,7 @@ def test_comeet_job_carries_description(monkeypatch):
     jobs = api_fetchers._fetch_comeet("https://www.comeet.com/jobs/Claroty/F2.004", "Claroty")
     assert seen["params"]["details"] == "true"
     assert jobs[0]["description"] == "6+ years of experience"
-    assert classify_by_description(jobs[0]["description"], jobs[0]["title"]) == "reject"
+    assert classify_job(jobs[0]["title"], jobs[0]["description"])["min_years"] == 6
 
 def test_eightfold_jobs_carry_description_ref(monkeypatch):
     import api_fetchers
@@ -739,7 +780,7 @@ def test_amazon_job_description_uses_basic_but_not_preferred_qualifications(monk
     monkeypatch.setattr(api_fetchers, "_request", lambda *a, **k: _Resp())
     job = api_fetchers._fetch_amazon("https://www.amazon.jobs/x", "Amazon")[0]
     assert "1+ years" in job["description"] and "7+ years" not in job["description"]
-    assert classify_by_description(job["description"], job["title"]) == "junior"
+    assert classify_job(job["title"], job["description"])["min_years"] == 1
 
 def test_short_page_text_is_not_a_description(monkeypatch):
     import job_scraper
@@ -761,7 +802,7 @@ def test_json_spec_description_from_several_paths(monkeypatch):
             "date": "openDate", "id": "jobId", "description": ["description", "requirements"]}
     job = api_fetchers._fetch_json(spec, "Elbit")[0]
     assert job["description"] == "Join us. 3+ years of experience BSc"
-    assert classify_by_description(job["description"], job["title"]) == "reject"
+    assert classify_job(job["title"], job["description"])["min_years"] == 3
 
 def test_comeet_json_spec_requests_details_and_joins_sections(monkeypatch):
     import api_fetchers
@@ -956,15 +997,16 @@ def test_run_scraper_end_to_end_with_fake_sources(monkeypatch):
     monkeypatch.setattr(job_scraper, "time", type("T", (), {"sleep": staticmethod(lambda s: None), "time": staticmethod(__import__("time").time)}))
 
     new = job_scraper.run_scraper()
-    got = {j["title"] + "|" + j["location"]: j.get("category") for j in new}
+    got = {j["title"] + "|" + j["location"]: (j.get("category"), j.get("level"), j.get("min_years"), j.get("max_years")) for j in new}
     assert got == {
-        "Junior Backend Engineer|Tel Aviv": None,       # matched by title
-        "DevOps Engineer|Tel Aviv": "junior",           # no role in title, description says 0-2 years
-        "Platform Engineer|Haifa": "maybe",             # nothing decisive in the description
+        # matched by title: no category; level from the title; years read from the description if there is one
+        "Junior Backend Engineer|Tel Aviv": (None, "junior", None, None),
+        # no role word in the title: stored with what its description says (nothing is rejected any more)
+        "Backend Engineer|Tel Aviv": ("desc", "unknown", 6, None),
+        "DevOps Engineer|Tel Aviv": ("desc", "junior", 0, 2),
+        "Platform Engineer|Haifa": ("desc", "unknown", None, None),
     }
-    # rejected by description (6+ years) -> remembered as a hidden row, not shown
-    assert any(j["title"] == "Backend Engineer" and j["category"] == "rejected" for j in store.saved)
-    assert not any(j["title"] == "Backend Engineer" for j in new)
+    assert not any(j.get("category") == "rejected" for j in store.saved)
     # the New York API job is dropped despite "?location=Israel" in the page URL
     assert not any(j["location"] == "New York" for j in new)
     # the Workday copy of the DevOps job is a duplicate of the other source's
@@ -972,45 +1014,22 @@ def test_run_scraper_end_to_end_with_fake_sources(monkeypatch):
     # the blog post (scraped, non-job link) never reaches the description step
     assert not any("Blog Co" in j["title"] for j in store.saved)
 
-def test_categorize_job_maybe():
-    assert _categorize_job({"category": "maybe", "matched_roles": []}) == "maybe"
-    assert _categorize_job({"category": "junior", "matched_roles": []}) == "junior"
-    assert _categorize_job({"matched_roles": ["intern"]}) == "student"
-
-
-def test_save_new_jobs_includes_category_only_when_set(monkeypatch):
+def test_save_new_jobs_writes_level_and_min_years_only_when_known(monkeypatch):
     sent = []
     monkeypatch.setattr(db.requests, "post",
                         lambda url, headers=None, json=None, **k: (sent.append(json), _FakeResponse({}, 201))[1])
     db.save_new_jobs([
-        {"id": "a", "title": "t", "site": "s", "category": "maybe"},
-        {"id": "b", "title": "t", "site": "s"},
+        {"id": "a", "title": "t", "site": "s", "category": "desc", "level": "senior", "min_years": 0, "max_years": 2},
+        {"id": "b", "title": "t", "site": "s", "level": "junior"},
+        {"id": "c", "title": "t", "site": "s"},
     ])
     rows = {r["id"]: r for batch in sent for r in batch}
-    assert rows["a"]["category"] == "maybe"
-    assert "category" not in rows["b"]
-    # PostgREST rejects bulk inserts with differing keys, so each shape is its own request
-    assert len(sent) == 2 and all(len({tuple(sorted(r)) for r in batch}) == 1 for batch in sent)
-
-def test_save_new_jobs_rejected_rows_are_hidden(monkeypatch):
-    sent = []
-    monkeypatch.setattr(db.requests, "post",
-                        lambda url, headers=None, json=None, **k: (sent.append(json), _FakeResponse({}, 201))[1])
-    db.save_new_jobs([{"id": "r", "title": "t", "site": "s", "category": "rejected"}])
-    assert sent[0][0]["category"] == "rejected"
-    assert sent[0][0]["dismissed"] is True
-
-def test_save_new_jobs_mixed_rows_never_share_a_batch(monkeypatch):
-    sent = []
-    monkeypatch.setattr(db.requests, "post",
-                        lambda url, headers=None, json=None, **k: (sent.append(json), _FakeResponse({}, 201))[1])
-    db.save_new_jobs([
-        {"id": "r", "title": "t", "site": "s", "category": "rejected"},
-        {"id": "m", "title": "t", "site": "s", "category": "maybe"},
-        {"id": "p", "title": "t", "site": "s"},
-    ])
+    assert rows["a"]["level"] == "senior" and rows["a"]["category"] == "desc"
+    assert (rows["a"]["min_years"], rows["a"]["max_years"]) == (0, 2)
+    assert "min_years" not in rows["b"] and rows["b"]["level"] == "junior"
+    assert "level" not in rows["c"] and "category" not in rows["c"]
+    assert not any("dismissed" in r for batch in sent for r in batch)
     assert len(sent) == 3
-    assert {r["id"] for batch in sent for r in batch if r.get("dismissed")} == {"r"}
 
 
 # ===========================================================================

@@ -1,23 +1,24 @@
 """
-reclassify_jobs.py - one-off cleanup for jobs already stored without a category.
+reclassify_jobs.py - backfill the level and required years of jobs already stored.
 
-Jobs saved before description-based classification existed (or before the
-`category` / `dismissed` columns were added) have no category and no role match,
-so the dashboard shows them as "Junior". This re-checks each one:
+Jobs saved before the `level` / `min_years` columns existed have neither, so a user's
+"years of experience" setting can't filter them. This reads each job's description and writes:
 
-  1. title contains an exclude keyword (senior, lead, leader, ...)  -> hidden
-  2. description says 3+ years / lead-level                           -> hidden
-  3. description says 0-2 years / entry level / graduate             -> 'junior'
-  4. otherwise                                                       -> 'maybe'
+  level      student / junior / mid / senior / unknown   (title first, then description phrases)
+  min_years / max_years  the experience range the description asks for ("2-4 years" -> 2 and 4,
+                         "3+ years" -> 3 and empty; both empty if it names none)
 
-Hidden = category 'rejected' + dismissed=true (same as the scraper does), so it
-is not re-added on the next run.
+Old hidden 'rejected' rows (the scraper used to throw away jobs asking for 2+ years) are
+re-opened: category becomes 'desc' and dismissed=false, so users whose
+experience setting fits them can see them. Rows whose link isn't a real job page (a scraped heading, product
+or blog page) stay hidden.
 
 Dry run by default — prints what would change. Pass --apply to write.
 
-    python reclassify_jobs.py            # preview
-    python reclassify_jobs.py --apply    # update the database
-    python reclassify_jobs.py --recheck-maybe   # preview, including jobs already marked 'maybe'
+    python backend/reclassify_jobs.py              # preview
+    python backend/reclassify_jobs.py --apply      # update the database
+    python backend/reclassify_jobs.py --all        # also re-read jobs that already have years
+    python backend/reclassify_jobs.py --company "Acme" --apply
 """
 
 import argparse
@@ -59,49 +60,51 @@ def _api_jobs(company: str, sites_by_name: dict) -> dict:
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--apply", action="store_true", help="write the changes (default: preview only)")
-    parser.add_argument("--recheck-maybe", action="store_true",
-                        help="also re-check jobs already marked 'maybe' (e.g. after descriptions became available)")
+    parser.add_argument("--all", action="store_true",
+                        help="re-read every visible job, e.g. ones stored before max_years existed")
     parser.add_argument("--company", help="only check jobs of this company (exact name)")
     args = parser.parse_args()
 
     if not db.is_configured():
         raise SystemExit("Supabase isn't configured (SUPABASE_URL / SUPABASE_KEY) — nothing to reclassify.")
 
-    config = js.apply_db_keywords(js.load_config())
-    exclude_keywords = config.get("exclude_keywords", [])
+    config = js.load_config()
     sites_by_name = {s["name"]: s for s in db.get_all_sites()}
 
-    rows = db.get_unclassified_jobs(include_maybe=args.recheck_maybe)
+    rows = db.get_jobs_to_reclassify(include_checked=args.all)
     if args.company:
         rows = [r for r in rows if r.get("company") == args.company]
-    print(f"{len(rows)} job(s) to check" + (" (no category, or 'maybe')" if args.recheck_maybe else " (no category)") + ".\n")
+    print(f"{len(rows)} job(s) to read.\n")
     by_company = defaultdict(list)
     for r in rows:
         by_company[r.get("company") or ""].append(r)
 
-    plan = []  # (row, verdict, reason)
+    plan = []  # (row, fields to write or None, note)
     for company, jobs in sorted(by_company.items()):
         api_jobs = _api_jobs(company, sites_by_name)
         for r in jobs:
             title = r.get("title", "")
-            excluded = js.matches_exclude(title, exclude_keywords)
-            if excluded:
-                plan.append((r, "reject", f"title has exclude keyword {excluded}"))
-                continue
             api_job = api_jobs.get(r.get("link", "")) or api_jobs.get(_norm(title))
             if not api_job and not js._looks_like_job_link(r.get("link", "")):
-                plan.append((r, "reject", "link doesn't look like a job page (scraped heading/product/blog?)"))
+                plan.append((r, None, "link doesn't look like a job page — left as it is"))
                 continue
-            desc =js.fetch_job_description(api_job or {"link": r.get("link", "")}, config)
+            desc = js.fetch_job_description(api_job or {"link": r.get("link", "")}, config)
             if not (api_job and api_job.get("description")):
                 time.sleep(random.uniform(*js.DESC_FETCH_DELAY))  # a network fetch was made — be polite
-            verdict = js.classify_by_description(desc, title)
-            plan.append((r, verdict, "description" if desc else "no readable description"))
+            if not desc.strip():
+                plan.append((r, None, "no readable description — left as it is"))
+                continue
+            info = js.classify_job(title, desc)
+            fields = {"level": info["level"], "min_years": info["min_years"], "max_years": info["max_years"]}
+            if r.get("category") == "rejected":
+                fields.update({"category": "desc", "dismissed": False})
+            plan.append((r, fields, "reopened" if "category" in fields else "updated"))
 
     counts = defaultdict(int)
-    for r, verdict, reason in plan:
-        counts[verdict] += 1
-        print(f"  {verdict:7}  {r.get('company', '')[:22]:22}  {r.get('title', '')[:50]:50}  ({reason})")
+    for r, fields, note in plan:
+        counts[note] += 1
+        shown = f"{fields['level']:8} years={fields['min_years']}..{fields['max_years'] or ''}" if fields else " " * 24
+        print(f"  {shown}  {r.get('company', '')[:22]:22}  {r.get('title', '')[:50]:50}  ({note})")
     print(f"\nSummary: {dict(counts)}")
 
     if not args.apply:
@@ -109,14 +112,11 @@ def main():
         return
 
     failed = 0
-    for r, verdict, _ in plan:
-        if verdict == "reject":
-            fields = {"category": "rejected", "dismissed": True}
-        else:
-            fields = {"category": verdict}
-        if not db.update_job(r["id"], fields):
+    for r, fields, _ in plan:
+        if fields and not db.update_job(r["id"], fields):
             failed += 1
-    print(f"\nUpdated {len(plan) - failed} job(s)" + (f", {failed} failed." if failed else "."))
+    done = sum(1 for _, f, _ in plan if f) - failed
+    print(f"\nUpdated {done} job(s)" + (f", {failed} failed." if failed else "."))
 
 
 if __name__ == "__main__":

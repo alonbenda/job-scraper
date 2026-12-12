@@ -49,10 +49,25 @@ drop policy if exists "user_jobs own" on user_jobs;
 create policy "user_jobs own" on user_jobs for all to authenticated
   using (user_id = auth.uid()) with check (user_id = auth.uid());
 
--- 4) Server-side filtering: the jobs the logged-in user should see.
--- A job is shown when, for THIS user's keywords:
+-- 4) Job level and required years (filled by the scraper / reclassify_jobs.py) and the
+--    user's own years of experience. level: student | junior | mid | senior | unknown, a
+--    label from the title (or description phrases). min_years / max_years: the experience
+--    range the description asks for ("2-4 years" = 2..4, "3+ years" = 3 and max_years NULL).
+--    user_state.experience_years: how many years THIS user has; empty = don't filter.
+--    A job matches when the user's number falls inside its range; a job that names no
+--    years always matches.
+alter table jobs add column if not exists level text;
+alter table jobs add column if not exists min_years smallint;
+alter table jobs add column if not exists max_years smallint;
+alter table user_state add column if not exists experience_years smallint;
+alter table user_state drop column if exists max_years;   -- replaced by experience_years
+
+-- 5) Server-side filtering: the jobs the logged-in user should see.
+-- A job is shown when, for THIS user's settings:
 --   * its title has no exclude keyword, and has a field keyword, and
---   * the title has a role keyword OR the scraper's description check said junior/maybe, and
+--   * the title has a role keyword, OR the scraper found it by its description
+--     (category set) and it isn't a description-only "senior" with unknown years, and
+--   * the job's years range contains the user's experience_years (when they set one), and
 --   * its location contains one of the user's location keywords (if they set any; unknown location passes)
 --   * and it isn't dismissed (globally, or by this user).
 -- Matching is whole-word and case-insensitive; Latin letters, digits, '_' and
@@ -81,7 +96,14 @@ language sql stable as $$
       and not exists (select 1 from kw k where k.kind = 'exclude' and kw_match(j.title, k.keyword))
       and exists (select 1 from kw k where k.kind = 'field' and kw_match(j.title, k.keyword))
       and (exists (select 1 from kw k where k.kind = 'role' and kw_match(j.title, k.keyword))
-           or j.category in ('junior', 'maybe'))
+           or (coalesce(j.category, 'rejected') <> 'rejected'
+               and (j.min_years is not null or coalesce(j.level, '') <> 'senior')))
+      and (j.min_years is null
+           or not exists (select 1 from user_state s where s.user_id = auth.uid() and s.experience_years is not null)
+           or exists (select 1 from user_state s
+                      where s.user_id = auth.uid()
+                        and s.experience_years >= j.min_years
+                        and (j.max_years is null or s.experience_years <= j.max_years)))
       and (coalesce(j.location, '') = ''
            or not exists (select 1 from kw k where k.kind = 'location')
            or exists (select 1 from kw k where k.kind = 'location'
@@ -91,7 +113,15 @@ language sql stable as $$
   )
   select coalesce(jsonb_agg(
     to_jsonb(h) - 'm_roles' - 'm_fields' - 'u_clicked_at'
-    || jsonb_build_object('matched_roles', h.m_roles, 'matched_fields', h.m_fields, 'clicked_at', h.u_clicked_at)
+    || jsonb_build_object(
+         'matched_roles', h.m_roles, 'matched_fields', h.m_fields, 'clicked_at', h.u_clicked_at,
+         -- rows stored before the level column existed: derive the label like the old dashboard did
+         'level', case
+           when h.level is not null then h.level
+           when h.category = 'maybe' then 'unknown'
+           when h.category = 'junior' then 'junior'
+           when h.m_roles ?| array['student', 'intern', 'internship'] then 'student'
+           else 'junior' end)
     order by h.first_seen desc), '[]'::jsonb)
   from hits h
 $$;

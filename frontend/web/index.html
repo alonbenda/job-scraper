@@ -92,7 +92,10 @@
   .cat-badge { font-size: 11px; padding: 2px 8px; border-radius: 10px; margin-right: 6px; }
   .cat-badge.student { background: #dcfce7; color: #166534; }
   .cat-badge.junior { background: #eff6ff; color: #1e40af; }
-  .cat-badge.maybe { background: #fef3c7; color: #92400e; }
+  .cat-badge.unknown { background: #fef3c7; color: #92400e; }
+  .cat-badge.mid { background: #ede9fe; color: #5b21b6; }
+  .cat-badge.senior { background: #fee2e2; color: #991b1b; }
+  .yrs { background: #f1f5f9; color: #475569; font-size: 11px; padding: 1px 6px; border-radius: 4px; margin-right: 3px; display: inline-block; }
   button.dismiss { background: none; border: none; color: #9ca3af; cursor: pointer; font-size: 14px; margin-left: 8px; padding: 0 4px; }
   button.dismiss:hover { color: #dc2626; }
   a.apply { color: #2563eb; text-decoration: none; font-size: 13px; }
@@ -190,7 +193,9 @@
         <option value="all">All categories</option>
         <option value="student">🎓 Student / Intern</option>
         <option value="junior">🚀 Junior / Entry-level</option>
-        <option value="maybe">❓ Not sure</option>
+        <option value="mid">🔷 Mid</option>
+        <option value="senior">🏔 Senior</option>
+        <option value="unknown">❓ Not sure</option>
       </select>
       <select id="timeFilter">
         <option value="all">Any time</option>
@@ -236,6 +241,7 @@ const NEW_BADGE_GRACE_MS = 2 * 60 * 1000; // jobs stay NEW for ~2 min after bein
 let allJobs = [];      // jobs the server's my_jobs() returns for THIS user's keywords
 let userKeywords = { role: [], field: [], exclude: [], location: [] };
 let lastViewedAt = null;
+let userExperience = null;   // this user's years of experience (null = don't filter by years)
 let setupDone = false;
 let sites = [];
 
@@ -260,6 +266,7 @@ function resetUserData() {
   setupDone = false;
   allJobs = []; lastViewedAt = null;
   userKeywords = { role: [], field: [], exclude: [], location: [] };
+  userExperience = null;
   document.getElementById('kwCard').open = false;
 }
 
@@ -353,10 +360,11 @@ async function supaFetch(path, options = {}) {
 
 // -- rendering (same logic as the local dashboard) --
 
+// The server (my_jobs) returns each job's level: student | junior | mid | senior | unknown
+const LEVEL_LABELS = { student: '🎓 Student', junior: '🚀 Junior', mid: '🔷 Mid', senior: '🏔 Senior', unknown: '❓ Not sure' };
+
 function categorize(job) {
-  if (job.category === 'maybe') return 'maybe';
-  const roles = job.matched_roles || [];
-  return roles.some(r => ['student', 'intern', 'internship'].includes(r)) ? 'student' : 'junior';
+  return LEVEL_LABELS[job.level] ? job.level : 'unknown';
 }
 
 function isNew(job) {
@@ -440,7 +448,9 @@ function renderJobs() {
   document.getElementById('emptyMsg').style.display = jobs.length ? 'none' : 'block';
   body.innerHTML = jobs.map(j => {
     const cat = categorize(j);
-    const catLabel = { student: '🎓 Student', maybe: '❓ Not sure' }[cat] || '🚀 Junior';
+    const catLabel = LEVEL_LABELS[cat];
+    const years = j.min_years == null ? '' :
+      `<span class="yrs" title="Years of experience in the description">${j.max_years != null && j.max_years !== j.min_years ? `${j.min_years}-${j.max_years}` : `${j.min_years}+`} yrs</span>`;
     const roles = (j.matched_roles || []).map(k => `<span class="kw">${k}</span>`).join('');
     const fields = (j.matched_fields || []).map(k => `<span class="kw field">${k}</span>`).join('');
     const visited = !!j.clicked_at;
@@ -454,7 +464,7 @@ function renderJobs() {
         <td data-label="Title">${isNew(j) ? '<span class="new-badge">NEW</span>' : ''}${j.title}</td>
         <td data-label="Company"><span class="cat-badge ${cat}">${catLabel}</span>${j.new_company ? '🆕 ' : ''}${j.company || ''}</td>
         <td data-label="Posted">${j.posted_date || '—'}</td>
-        <td data-label="Keywords">${roles}${fields}</td>
+        <td data-label="Keywords">${years}${roles}${fields}</td>
         <td data-label="Link">${link}<button class="dismiss" data-job-id="${j.id}" title="Remove this job from the dashboard">✕</button></td>
       </tr>`;
   }).join('');
@@ -508,9 +518,10 @@ async function loadJobs() {
   const resp = await supaFetch('/rest/v1/rpc/my_jobs', { method: 'POST', body: JSON.stringify({ p_limit: 3000 }) });
   if (!resp.ok) throw new Error('my_jobs failed: ' + resp.status);
   allJobs = await resp.json();
-  const stResp = await supaFetch('/rest/v1/user_state?select=last_viewed_at');
+  const stResp = await supaFetch('/rest/v1/user_state?select=last_viewed_at,experience_years');
   const st = stResp.ok ? await stResp.json() : [];
   lastViewedAt = st[0]?.last_viewed_at || null;
+  userExperience = st[0]?.experience_years ?? null;
   renderJobs();
 }
 
@@ -573,7 +584,16 @@ async function loadKeywords() {
   try {
     await fetchOwnKeywords();
     const kws = userKeywords;
-    body.innerHTML = KW_GROUPS.map(([kind, title, hint]) => `
+    const yearsGroup = `
+      <div class="kw-group">
+        <h3>My years of experience</h3>
+        <div class="hint">Show jobs whose required range includes this number — e.g. 3 matches "2-4 years" and "1+ years", but not "0-2 years" or "5+ years". Empty = don't filter by years. Jobs that don't state years are always shown.</div>
+        <form class="kw-add" id="yearsForm">
+          <input type="number" id="experienceYears" min="0" max="30" placeholder="Any" value="${userExperience ?? ''}">
+          <button type="submit">Save</button>
+        </form>
+      </div>`;
+    body.innerHTML = yearsGroup + KW_GROUPS.map(([kind, title, hint]) => `
       <div class="kw-group">
         <h3>${title} (${kws[kind].length})</h3>
         <div class="hint">${hint}</div>
@@ -617,9 +637,25 @@ document.getElementById('kwBody').addEventListener('click', e => {
   const b = e.target.closest('button[data-kw]');
   if (b) kwAction(() => deleteKeyword(b.dataset.kind, b.dataset.kw));
 });
+async function saveExperience(value) {
+  const resp = await supaFetch('/rest/v1/user_state?on_conflict=user_id', {
+    method: 'POST',
+    headers: { 'Prefer': 'resolution=merge-duplicates' },
+    body: JSON.stringify({ experience_years: value }),
+  });
+  if (!resp.ok) { alert('Saving your experience failed — has backend/schema.sql been run in Supabase?'); return; }
+  userExperience = value;
+  await loadJobs();   // the server re-filters with the new number
+}
+
 document.getElementById('kwBody').addEventListener('submit', e => {
   e.preventDefault();
   const f = e.target, input = f.querySelector('input');
+  if (f.id === 'yearsForm') {
+    const raw = input.value.trim();
+    saveExperience(raw === '' ? null : Math.max(0, Math.min(30, parseInt(raw, 10) || 0)));
+    return;
+  }
   if (input.value.trim()) kwAction(() => addKeyword(f.dataset.kind, input.value));
 });
 document.getElementById('kwCard').addEventListener('toggle', e => {

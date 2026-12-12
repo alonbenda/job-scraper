@@ -868,7 +868,7 @@ def matches_candidate(title: str, role_keywords: list[str], field_keywords: list
     return matches_field(title, field_keywords)
 
 
-# --- Description-based seniority classification (ordered rules) -------------
+# --- Job level and required years, read from the title / description ---------
 
 # "3+ years", "0-2 years", "1 to 3 yrs" ...
 _YEARS_EN_RE = re.compile(
@@ -876,9 +876,36 @@ _YEARS_EN_RE = re.compile(
 # "5 שנות ניסיון", "3-5 שנים"
 _YEARS_HE_RE = re.compile(
     r'(\d{1,2})\s*\+?\s*(?:(?:-|–)\s*(\d{1,2})\s*)?(?:שנות|שנים|שנה)')
-_SENIOR_RE = re.compile(
-    r'\b(?:team\s+lead|tech(?:nical)?\s+lead|principal\s+(?:software\s+)?(?:engineer|developer)|'
+
+# --- Job level: student / junior / mid / senior --------------------------------
+# A job's level is a LABEL (shown in the dashboard), decided by its title first and,
+# when the title says nothing, by phrases in its description. It is not a filter and
+# says nothing about years: each user filters by years with their own "years of experience"
+# setting (see min_years below and my_jobs() in schema.sql).
+_STUDENT_TITLE_RE = re.compile(
+    r'\b(?:students?|interns?|internships?|סטודנט(?:ים|ית|ות)?|מתמחה|מתמחים|התמחות)\b', re.I)
+_JUNIOR_TITLE_RE = re.compile(
+    r'\b(?:junior|jr\b\.?|entry[- ]level|new\s+grads?|graduates?|early[- ]career|trainee|'
+    r'ג\'וניור|ג׳וניור|זוטר(?:ה|ים|ות)?|בוגר(?:ים|ות|י)?[.\s/]*(?:ות\s+)?טרי(?:ים|ות)?)\b'
+    r'|(?-i:\b(?:Engineer|Developer)\s+I(?![A-Za-z]))',
+    re.I)
+_MID_TITLE_RE = re.compile(
+    r'\b(?:mid[- ]?level|intermediate|mid\s+(?:level\s+)?(?:engineer|developer))\b'
+    r'|(?-i:\b(?:Engineer|Developer)\s+II(?![A-Za-z]))',
+    re.I)
+_SENIOR_TITLE_RE = re.compile(
+    r'\b(?:senior|sr\b\.?|lead|leader|team\s+lead|principal|staff|architect|manager|management|'
+    r'director|head\s+of|vp|chief|בכיר(?:ה)?|ראש\s+צוות|מוביל(?:ה)?|מנהל(?:ת)?|סמנכ"ל)\b'
+    r'|(?-i:\b(?:Engineer|Developer)\s+(?:III|IV)(?![A-Za-z]))',
+    re.I)
+
+# Description phrases, used only when the title doesn't say. "team lead" is deliberately
+# absent: descriptions mention the lead you will work WITH.
+_SENIOR_DESC_RE = re.compile(
+    r'\b(?:principal\s+(?:software\s+)?(?:engineer|developer)|'
     r'staff\s+(?:software\s+)?(?:engineer|developer)|(?:engineer|developer)\s+(?:iii|iv))\b', re.I)
+_MID_DESC_RE = re.compile(
+    r'\b(?:mid[- ]?level|intermediate[- ]level)\b|(?-i:\b(?:Engineer|Developer)\s+II(?![A-Za-z]))', re.I)
 _JUNIOR_RE = re.compile(
     r'\b(?:entry[- ]level|new\s+grads?|recent\s+graduates?|fresh\s+graduates?|'
     r'graduate\s+(?:program|role|position|engineer|developer)|early[- ]career|trainee|'
@@ -887,6 +914,8 @@ _JUNIOR_RE = re.compile(
     r'|ללא\s+ניסיון|ללא\s+צורך\s+בניסיון|בוגר(?:ים|ות|י)?[.\s/]*(?:ות\s+)?טרי(?:ים|ות)?|בתחילת\s+דרכ'
     r'|\b(?-i:(?:Engineer|Developer)\s+I(?![A-Za-z]))',  # case-sensitive on purpose: "Engineer I", not "engineer i will"
     re.I)
+
+LEVELS = ("student", "junior", "mid", "senior", "unknown")
 
 
 def _extract_experience_years(text: str) -> list[tuple[int, int | None]]:
@@ -905,23 +934,41 @@ def _extract_experience_years(text: str) -> list[tuple[int, int | None]]:
     return found
 
 
-def classify_by_description(text: str, title: str = "") -> str:
-    """
-    Ordered rules for a job whose title has no role keyword:
-      1. 'reject' — requires 2+ years, or lead/principal/staff/Engineer III+
-      2. 'junior' — up to 1 year minimum, entry level, graduate, new grad, ...
-      3. 'maybe'  — can't tell (shown separately in the dashboard)
-    """
-    full = f"{title}\n{text or ''}"
-    years = _extract_experience_years(full)
-    if any(low >= 2 for low, _ in years) or _SENIOR_RE.search(full):
-        return "reject"
-    # Minimum must be at most 1 year ("1+", "0-2", "1-3" yes — "2+", "2-4" are rejected above).
-    if any(low <= 1 and (high is None or high <= 3) for low, high in years) \
-            or _JUNIOR_RE.search(full):
-        return "junior"
-    return "maybe"
+def level_from_title(title: str) -> str:
+    """'student' | 'junior' | 'senior' | 'mid' | 'unknown', from the title alone."""
+    for level, rx in (("student", _STUDENT_TITLE_RE), ("junior", _JUNIOR_TITLE_RE),
+                      ("senior", _SENIOR_TITLE_RE), ("mid", _MID_TITLE_RE)):
+        if rx.search(title or ""):
+            return level
+    return "unknown"
 
+
+def classify_job(title: str, description: str = "") -> dict:
+    """
+    {"level": ..., "min_years": int | None, "max_years": int | None} for one job.
+
+    level: the title decides; if it says nothing, phrases in the description do
+    (entry level / mid-level / principal engineer ...), else 'unknown'.
+    min_years / max_years: the experience range the description asks for. The strictest
+    mention wins ("3-5 years Python, 1 year SQL" -> 3..5); max_years is None for an
+    open-ended "3+" or a single number, and both are None when the description names none
+    (or there is no description). Nothing here rejects a job: each user's own
+    experience setting is compared with this range (my_jobs() in schema.sql).
+    """
+    level = level_from_title(title)
+    years = _extract_experience_years(f"{title}\n{description or ''}") if description else []
+    if level == "unknown" and description:
+        for lv, rx in (("junior", _JUNIOR_RE), ("mid", _MID_DESC_RE), ("senior", _SENIOR_DESC_RE)):
+            if rx.search(description):
+                level = lv
+                break
+    min_years = max_years = None
+    if years:
+        # strictest mention = the highest minimum; on a tie the wider (open-ended) one
+        low, high = max(years, key=lambda y: (y[0], 10**6 if y[1] is None else y[1]))
+        min_years = min(low, 30)
+        max_years = None if high is None else min(high, 30)
+    return {"level": level, "min_years": min_years, "max_years": max_years}
 
 
 # Places seen on careers-site locations that the plain substring list in
@@ -1330,17 +1377,6 @@ def fetch_job_description(job: dict, config: dict) -> str:
     return ""
 
 
-def _categorize_job(job: dict) -> str:
-    """Categorize a job as 'student', 'junior' or 'maybe' (description was inconclusive)."""
-    if job.get("category") == "maybe":
-        return "maybe"
-    roles = job.get("matched_roles", [])
-    for r in roles:
-        if r in ("student", "intern", "internship"):
-            return "student"
-    return "junior"
-
-
 # ---------------------------------------------------------------------------
 # Main logic
 # ---------------------------------------------------------------------------
@@ -1412,7 +1448,6 @@ def run_scraper():
     currently_live_ids = set()  # Track job IDs found in this scan
     existing_seen_ids = []  # Track IDs of jobs we've already seen
     id_migrations = {}      # old link-based job ID -> external-ID-based one
-    rejected_jobs = []      # Jobs rejected by description — stored hidden so they aren't re-fetched
     desc_fetches = 0       # Description fetches used so far this run
 
     # --- Parallel scraping with ThreadPoolExecutor ---
@@ -1517,6 +1552,7 @@ def run_scraper():
                 continue
             match = matches_job(job["title"], role_keywords, field_keywords, exclude_keywords)
             if match:
+                job["level"] = level_from_title(job["title"])
                 job["matched_keywords"] = match["all"]
                 job["matched_roles"] = match["roles"]
                 job["matched_fields"] = match["fields"]
@@ -1535,14 +1571,14 @@ def run_scraper():
             matching = dedupe_across_sources(matching, entry_name, cross_source_seen)
             candidates = dedupe_across_sources(candidates, entry_name, cross_source_seen)
 
-        # Jobs with no role keyword in the title: decide by description (ordered rules)
+        # Jobs with no role keyword in the title: stored with the level and years read from the
+        # description (nothing is rejected here — each user's own keywords and experience setting decide)
         if candidates:
             assign_job_ids(candidates, context_jobs=jobs)
             for job in candidates:
                 jid, legacy = job["id"], job.get("legacy_id")
                 if jid in seen_job_ids or legacy in seen_job_ids:
-                    # Already stored earlier (kept, "maybe", or rejected-by-description):
-                    # keep it live so last_seen is bumped, and don't re-fetch.
+                    # Already stored earlier: keep it live so last_seen is bumped, and don't re-fetch.
                     matching.append(job)
                     continue
                 if desc_fetches >= MAX_DESC_FETCHES_PER_RUN:
@@ -1551,20 +1587,14 @@ def run_scraper():
                 desc = fetch_job_description(job, config)
                 time.sleep(random.uniform(*DESC_FETCH_DELAY))
                 if not desc.strip():
-                    # Can't judge a job we can't read (JS-only page, blocked, rate-limited):
-                    # filing it as 'maybe' let 4-5 year jobs through. Not stored, so it's
-                    # retried on the next run.
+                    # Without a description there are no years to filter by (JS-only page,
+                    # blocked, rate-limited): not stored, so it's retried on the next run.
                     logger.info(f"  [{url_entry.get('name')}] no readable description, skipping for now: {job['title'][:80]}")
                     seen_job_ids.discard(jid)
                     continue
-                verdict = classify_by_description(desc, job["title"])
-                if verdict == "reject":
-                    # Remembered as a hidden row so the next run doesn't fetch it again
-                    job["category"] = "rejected"
-                    rejected_jobs.append(job)
-                    seen_job_ids.add(jid)
-                    continue
-                job["category"] = verdict  # 'junior' or 'maybe'
+                info = classify_job(job["title"], desc)
+                job["category"] = "desc"  # reached the dashboard by description, not by a role word in the title
+                job["level"], job["min_years"], job["max_years"] = info["level"], info["min_years"], info["max_years"]
                 job["matched_fields"] = matches_field(job["title"], field_keywords)
                 job["matched_roles"] = []
                 job["matched_keywords"] = job["matched_fields"]
@@ -1594,6 +1624,19 @@ def run_scraper():
                 new_jobs.append(job)
                 seen_job_ids.add(jid)  # Prevent duplicates within same scan
 
+        # New jobs matched by title still get their description read (budget permitting),
+        # so users' experience settings can filter them too; without it min_years stays empty
+        # and the job passes every years filter.
+        for job in new_jobs:
+            if job.get("category") == "desc" or desc_fetches >= MAX_DESC_FETCHES_PER_RUN:
+                continue
+            desc_fetches += 1
+            desc = fetch_job_description(job, config)
+            time.sleep(random.uniform(*DESC_FETCH_DELAY))
+            if desc.strip():
+                info = classify_job(job["title"], desc)
+                job["level"], job["min_years"], job["max_years"] = info["level"], info["min_years"], info["max_years"]
+
         if new_jobs:
             logger.info(f"  ✅ [{url_entry.get('name')}] {len(new_jobs)} NEW matching job(s)")
             all_new_jobs.extend(new_jobs)
@@ -1601,7 +1644,7 @@ def run_scraper():
             logger.info(f"  [{url_entry.get('name')}] {len(matching)} matching, 0 new")
 
     # Save data
-    store.save_new_jobs(all_new_jobs + rejected_jobs)
+    store.save_new_jobs(all_new_jobs)
     if id_migrations:
         logger.info(f"🔁 Re-keying {len(id_migrations)} stored job(s) to external IDs")
         store.rename_job_ids(id_migrations)

@@ -61,18 +61,31 @@ One-time setup:
    python backend/migrate_to_supabase.py --keywords-for you@example.com
    ```
 
-How the filtering works: the scraper takes the **union** of all users' role/field/location keywords (and only the exclude words *every* user has) and stores each job that could match at least one user. When a user's dashboard loads, Postgres runs `my_jobs()` with *that user's* keywords (whole-word, case-insensitive match on the title, plus the description-based junior/maybe category for titles without a role word). A keyword no stored job matches yet shows results after the scraper's next run. Jobs stored before this change were already filtered by the old global lists.
+How the filtering works: the scraper takes the **union** of all users' role/field/location keywords (and only the exclude words *every* user has) and stores each job that could match at least one user. When a user's dashboard loads, Postgres runs `my_jobs()` with *that user's* keywords (whole-word, case-insensitive match on the title; titles without a role word are matched through their description and the user's years of experience). A keyword no stored job matches yet shows results after the scraper's next run. Jobs stored before this change were already filtered by the old global lists.
 
-### Junior detection without "junior" in the title
+### Job level and years of experience
 
-Jobs with a field keyword but no role keyword in the title get their description fetched and classified by ordered rules (`classify_by_description` in `job_scraper.py`): **reject** (3+ years, lead/principal/staff…) → **junior** (0–2 years, entry level, graduate…) → otherwise **maybe** ("Not sure" in the dashboard). Rejected jobs are stored as hidden rows (`category='rejected'`, `dismissed=true`) so they aren't fetched again, and are cleaned up with the other stale jobs; at most `MAX_DESC_FETCHES_PER_RUN` descriptions are fetched per run.
+Every stored job gets a **level** — student / junior / mid / senior / unknown — and, when the description names it, the **experience range** it asks for: `min_years` / `max_years` ("2-4 years" → 2..4, "3+ years" or "1 year" → 3 / 1 with no upper bound; with several mentions the strictest — highest minimum — wins).
 
-Rejected rows are hidden for everyone (`dismissed = true`); the ✕ button on a dashboard row hides a job only for that user (`user_jobs`). Run once in the Supabase SQL editor:
+- **level** is a label (shown on the dashboard, filterable there). The title decides (`level_from_title`: intern/student, junior/entry/graduate/Engineer I, mid-level/Engineer II, senior/lead/principal/staff/manager/Engineer III+); when the title says nothing, phrases in the description do (`classify_job`: "entry level", "mid-level", "principal engineer"…). It does not depend on years and nothing is rejected because of it.
+- **Years are a per-user filter**: each user enters their **years of experience** in the Filter keywords panel (empty = don't filter). The server then shows the jobs whose range *contains* that number: 3 matches "2-4 years" and "1+ years", but not "0-2 years" or "5+ years". Jobs that state no years are always shown.
+- Jobs with a field keyword but no role keyword in the title ("Software Engineer") are found by their description (budget `MAX_DESC_FETCHES_PER_RUN` per run) and stored with `category='desc'`. A user sees them if the years filter allows — except a description-only "senior" with unknown years, which can't be checked against the number. New jobs matched by title also get their description read (budget permitting) so the years filter covers them too.
+
+Run once in the Supabase SQL editor (the columns are in `backend/schema.sql`, section 4):
 
 ```sql
 alter table jobs add column if not exists category text;
 alter table jobs add column if not exists dismissed boolean not null default false;
 ```
+
+Then backfill the jobs stored before levels existed (including the old hidden "rejected" ones, which are re-opened):
+
+```bash
+python backend/reclassify_jobs.py            # preview
+python backend/reclassify_jobs.py --apply
+```
+
+Jobs read by an earlier version of the scraper have no `max_years`; re-read them with `python backend/reclassify_jobs.py --all --apply`.
 
 ## Customization
 

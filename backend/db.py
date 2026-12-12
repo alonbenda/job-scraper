@@ -225,16 +225,20 @@ def save_new_jobs(jobs: list[dict]):
                 "first_seen": datetime.now(timezone.utc).isoformat(),
                 "last_seen": datetime.now(timezone.utc).isoformat(),
             }
-            # Only description-classified jobs carry a category ('junior'/'maybe');
-            # leaving it out for the rest keeps older schemas working.
+            # Optional columns: only jobs that were classified carry them, and leaving the
+            # rest out keeps older schemas working for the plain rows.
             if job.get("category"):
-                row["category"] = job["category"]
-            if job.get("category") == "rejected":
-                row["dismissed"] = True  # hidden from the dashboard; kept only so it isn't re-fetched
+                row["category"] = job["category"]   # 'desc' = found by description, not by a role word in the title
+            if job.get("level"):
+                row["level"] = job["level"]
+            if job.get("min_years") is not None:
+                row["min_years"] = job["min_years"]
+                if job.get("max_years") is not None:
+                    row["max_years"] = job["max_years"]   # None = open-ended ("3+")
             rows.append(row)
 
         # Batch insert. PostgREST rejects a bulk insert whose objects have different
-        # keys (PGRST102), and only some rows carry 'category'/'dismissed' — so post
+        # keys (PGRST102), and only some rows carry 'category'/'level'/'min_years'/'max_years' — so post
         # each key-shape as its own batch.
         groups: dict[tuple, list[dict]] = {}
         for r in rows:
@@ -354,20 +358,22 @@ def update_job(job_id: str, fields: dict) -> bool:
         return False
 
 
-def get_unclassified_jobs(limit: int = 5000, include_maybe: bool = False) -> list[dict]:
-    """Visible jobs with no category and no role match — i.e. stored before
-    description-based classification existed (or before its columns did).
-    include_maybe also returns jobs already marked 'maybe', to re-check them."""
-    category = "or(category.is.null,category.eq.maybe)" if include_maybe else "category.is.null"
-    resp = requests.get(
-        f"{SUPABASE_URL}/rest/v1/jobs",
-        headers=_headers(),
-        params={"select": "id,title,company,link,matched_roles,category,dismissed",
-                "and": f"({category},or(dismissed.is.null,dismissed.eq.false))",
-                "limit": limit},
-    )
+def get_jobs_to_reclassify(include_checked: bool = False, limit: int = 5000) -> list[dict]:
+    """
+    Jobs whose level / required years were never read from a description: visible rows
+    stored before the `level` / `min_years` columns existed, and the old hidden
+    'rejected' rows. include_checked returns every visible job instead.
+    """
+    params = {"select": "id,title,company,link,category,dismissed,level,min_years",
+              "order": "first_seen.desc", "limit": limit}
+    if include_checked:
+        params["or"] = "(dismissed.is.null,dismissed.eq.false,category.eq.rejected)"
+    else:
+        params["or"] = ("(category.eq.rejected,"
+                        "and(min_years.is.null,or(dismissed.is.null,dismissed.eq.false)))")
+    resp = requests.get(f"{SUPABASE_URL}/rest/v1/jobs", headers=_headers(), params=params)
     resp.raise_for_status()
-    return [r for r in resp.json() if not r.get("matched_roles")]
+    return resp.json()
 
 
 # ---------------------------------------------------------------------------
