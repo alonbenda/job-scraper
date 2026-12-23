@@ -107,7 +107,8 @@ Edit `config.json`:
 | `setup_scheduler.bat` | Windows scheduler setup |
 | `scripts/run_scraper.bat` | Manual local launcher |
 | `requirements.txt` | Python dependencies |
-| `tests/tests.py` | Unit tests (`pytest tests/tests.py`) |
+| `backend/test/tests.py` | Backend unit tests (`pytest backend/test/tests.py`) |
+| `frontend/test/test_keyword_search.py` | Tests for the keyword library and search-as-you-type (needs Node.js) |
 | `seen_jobs.json` | Auto-generated: tracks seen jobs (local-file fallback mode only) |
 | `scraper.log` | Auto-generated: log file |
 

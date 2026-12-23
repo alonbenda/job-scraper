@@ -30,7 +30,7 @@ jobs:
 
       - name: Run tests
         run: |
-          python -m pytest tests/tests.py -v
+          python -m pytest backend/test/tests.py frontend/test/test_keyword_search.py -v
 
   # CD: Run the scraper (only on schedule or manual trigger)
   scrape:
