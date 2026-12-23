@@ -169,7 +169,7 @@
     </div>
   </header>
 
-  <div class="card">
+  <div class="card admin-only" id="statsCard" style="display:none;">
     <div class="stats" id="statsRow"></div>
     <div class="site-list" id="siteList"></div>
   </div>
@@ -180,7 +180,7 @@
     <div id="kwBody"></div>
   </details>
 
-  <div class="card drop-card">
+  <div class="card drop-card admin-only" style="display:none;">
     <h2>📉 Sharp drops in job count</h2>
     <div class="hint">Sites that returned far fewer jobs than their recent typical count — their HTML may have changed. Clears automatically once the count recovers.</div>
     <div id="dropList"></div>
@@ -244,6 +244,8 @@ let lastViewedAt = null;
 let userExperience = null;   // this user's years of experience (null = don't filter by years)
 let setupDone = false;
 let sites = [];
+const ADMIN_EMAIL = 'bendaalon@gmail.com';
+let isAdmin = false;   // cosmetic gate: site-health report + new-company marker are owner-only
 
 // -- auth --
 
@@ -267,7 +269,13 @@ function resetUserData() {
   allJobs = []; lastViewedAt = null;
   userKeywords = { role: [], field: [], exclude: [], location: [] };
   userExperience = null;
+  isAdmin = false; sites = [];
+  applyRole();
   document.getElementById('kwCard').open = false;
+}
+
+function applyRole() {
+  document.querySelectorAll('.admin-only').forEach(el => el.style.display = isAdmin ? '' : 'none');
 }
 
 function showLogin(message) {
@@ -314,6 +322,13 @@ function currentUserId() {
     const payload = getTokens().access.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
     return JSON.parse(atob(payload)).sub;
   } catch { return null; }
+}
+
+function currentUserEmail() {
+  try {
+    const payload = getTokens().access.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    return (JSON.parse(atob(payload)).email || '').toLowerCase();
+  } catch { return ''; }
 }
 
 async function refreshSession() {
@@ -457,12 +472,13 @@ function renderJobs() {
     const link = j.link
       ? `<a class="apply ${visited ? 'visited' : ''}" href="${j.link}" target="_blank" rel="noopener" data-job-id="${j.id}">${visited ? '✓ Visited' : 'Apply →'}</a>`
       : 'N/A';
-    const rowClasses = [isNew(j) ? 'new-row' : '', j.new_company ? 'new-company-row' : ''].filter(Boolean).join(' ');
-    const rowTitle = j.new_company ? 'title="New company — not one of the directly-scraped sites"' : '';
+    const showNewCo = isAdmin && j.new_company;
+    const rowClasses = [isNew(j) ? 'new-row' : '', showNewCo ? 'new-company-row' : ''].filter(Boolean).join(' ');
+    const rowTitle = showNewCo ?'title="New company — not one of the directly-scraped sites"' : '';
     return `
       <tr class="${rowClasses}" ${rowTitle}>
         <td data-label="Title">${isNew(j) ? '<span class="new-badge">NEW</span>' : ''}${j.title}</td>
-        <td data-label="Company"><span class="cat-badge ${cat}">${catLabel}</span>${j.new_company ? '🆕 ' : ''}${j.company || ''}</td>
+        <td data-label="Company"><span class="cat-badge ${cat}">${catLabel}</span>${showNewCo ? '🆕 ' : ''}${j.company || ''}</td>
         <td data-label="Posted">${j.posted_date || '—'}</td>
         <td data-label="Keywords">${years}${roles}${fields}</td>
         <td data-label="Link">${link}<button class="dismiss" data-job-id="${j.id}" title="Remove this job from the dashboard">✕</button></td>
@@ -663,8 +679,10 @@ document.getElementById('kwCard').addEventListener('toggle', e => {
 });
 
 async function refreshAll() {
+  isAdmin = currentUserEmail() === ADMIN_EMAIL;
+  applyRole();
   await ensureUserSetup();
-  await Promise.all([loadJobs(), loadSites()]);
+  await Promise.all([loadJobs(), isAdmin ? loadSites() : Promise.resolve()]);
   document.getElementById('lastRefreshed').textContent = 'Last refreshed: ' + new Date().toLocaleTimeString();
   try {
     await markViewed();
