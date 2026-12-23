@@ -65,7 +65,11 @@
   .kw-chip { display: inline-flex; align-items: center; background: #f1f5f9; border-radius: 12px; padding: 2px 4px 2px 10px; margin: 2px; font-size: 12px; }
   .kw-chip button { background: none; border: none; color: #9ca3af; cursor: pointer; font-size: 13px; padding: 0 4px; }
   .kw-chip button:hover { color: #dc2626; }
-  .kw-add { display: inline-flex; gap: 4px; margin-top: 6px; }
+  .kw-sugg { position: absolute; top: 100%; left: 0; z-index: 10; min-width: 260px; max-width: 360px; background: var(--card); border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 4px 12px rgba(0,0,0,.12); margin-top: 2px; }
+  .kw-sugg-item { padding: 6px 10px; font-size: 13px; cursor: pointer; }
+  .kw-sugg-item:hover { background: #eff6ff; }
+  .kw-sugg-hint { display: block; font-size: 11px; color: var(--muted); }
+  .kw-add { display: inline-flex; gap: 4px; margin-top: 6px; position: relative; }
   .kw-add input { padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; font-size: 12px; }
   .kw-add button { padding: 5px 10px; border: 1px solid var(--border); border-radius: 6px; background: #f8fafc; cursor: pointer; font-size: 12px; }
   .kw-note { font-size: 12px; color: var(--muted); margin-top: 10px; }
@@ -327,7 +331,7 @@ function currentUserId() {
 function currentUserEmail() {
   try {
     const payload = getTokens().access.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
-    return (JSON.parse(atob(payload)).email || '').toLowerCase();
+    return JSON.parse(atob(payload)).email || '';
   } catch { return ''; }
 }
 
@@ -576,6 +580,128 @@ const KW_GROUPS = [
   ['location', 'Locations', 'Job location must contain one of these'],
 ];
 
+// Library of ready-made keywords per group. Typing in an "Add…" box searches it; anything not in it can still be added by hand.
+const KW_LIBRARY = {
+  role: [
+    'student', 'students', 'intern', 'internship', 'junior', 'entry level', 'entry-level', 'early career', 'new grad',
+    'graduate', 'graduates', 'trainee', 'apprentice', 'associate', 'working student', 'student position', 'mid-level', 'mid level',
+    'סטודנט', 'סטודנטית', 'משרת סטודנט', 'מתמחה', 'התמחות', "ג'וניור", 'זוטר', 'בוגר', 'בוגרים', 'ללא ניסיון',
+  ],
+  field: [
+    // development
+    'software', 'sw', 'developer', 'development', 'engineer', 'engineering', 'programmer', 'backend', 'back-end', 'frontend', 'front-end',
+    'full stack', 'full-stack', 'fullstack', 'web', 'mobile', 'ios', 'android', 'application', 'api', 'platform', 'r&d', 'embedded', 'firmware', 'game',
+    // languages & tech
+    'python', 'java', 'c++', 'c#', 'rust', 'golang', 'javascript', 'typescript', 'react', 'node', 'flutter', 'linux', 'kubernetes', 'sap',
+    // data & AI
+    'data', 'data science', 'data scientist', 'data analyst', 'data engineer', 'analytics', 'bi', 'ai', 'ml', 'machine learning', 'deep learning',
+    'llm', 'nlp', 'computer vision', 'vision', 'algorithm', 'algorithms', 'research', 'researcher', 'scientist',
+    // infrastructure & security
+    'devops', 'sre', 'cloud', 'aws', 'infrastructure', 'network', 'networking', 'storage', 'security', 'cyber', 'offensive', 'red team', 'threat', 'it', 'systems',
+    // testing
+    'qa', 'automation', 'test', 'testing', 'validation', 'verification', 'quality',
+    // hardware & chips
+    'hardware', 'hw', 'chip', 'asic', 'fpga', 'vlsi', 'rtl', 'dft', 'physical design', 'design verification', 'silicon', 'soc', 'cpu', 'gpu',
+    'analog', 'digital', 'rf', 'electronics', 'electrical', 'board design', 'signal processing', 'radar', 'modem', '5g',
+    // other
+    'mechanical', 'optics', 'integration', 'solutions', 'support engineer', 'technical',
+    // Hebrew
+    'תוכנה', 'מפתח', 'מפתחת', 'פיתוח', 'מהנדס', 'מהנדסת', 'הנדסה', 'הנדסת תוכנה', 'אלגוריתם', 'דאטה', 'נתונים', 'ענן', 'סייבר', 'אבטחה',
+    'אוטומציה', 'בדיקות', 'אמבדד', 'חומרה', 'שבבים', 'אלקטרוניקה', 'למידת מכונה', 'בינה מלאכותית', 'תשתיות',
+  ],
+  exclude: [
+    'senior', 'sr', 'sr.', 'staff', 'principal', 'lead', 'team lead', 'tech lead', 'leader', 'manager', 'management', 'director', 'head of',
+    'vp', 'chief', 'president', 'executive', 'architect', 'expert', 'advisor', 'consultant', 'experienced',
+    'sales', 'marketing', 'recruiter', 'hr', 'finance', 'legal', 'account', 'representative', 'business development',
+    'product manager', 'program manager', 'project manager', 'technician', 'customer success', 'procurement',
+    'בכיר', 'בכירה', 'מנהל', 'מנהלת', 'ניהול', 'מוביל', 'סמנכ"ל', 'ראש צוות', 'מומחה', 'יועץ', 'איש מכירות', 'גיוס', 'טכנאי',
+  ],
+  location: [
+    'israel', 'remote', 'hybrid',
+    'tel aviv', 'tel-aviv', 'tlv', 'ramat gan', 'givatayim', 'bnei brak', 'holon', 'bat yam', 'rishon lezion', 'rehovot', 'ness ziona', 'yavne', 'lod', 'ramla',
+    'modiin', 'petah tikva', 'petach tikva', 'rosh haayin', 'or yehuda', 'kfar saba', 'raanana', 'hod hasharon', 'herzliya', 'netanya', 'hadera', 'caesarea',
+    'haifa', 'yokneam', 'tirat carmel', 'nesher', 'kiryat ata', 'nazareth', 'afula', 'migdal haemek', 'karmiel', 'jerusalem', 'beer sheva', 'ashdod',
+    'ashkelon', 'kiryat gat', 'kiryat shmona', 'eilat', 'shoham', 'kadima', 'azor',
+    'north', 'center', 'south', 'sharon', 'shfela', 'gush dan', 'haifa district', 'tel aviv district', 'center district',
+    'united states', 'europe', 'india', 'ireland', 'germany', 'netherlands',
+  ],
+};
+
+// Short explanations, only for words whose meaning isn't obvious. Shown next to the suggestion.
+const KW_HINTS = {
+  'associate': 'A level just below mid-level',
+  'trainee': 'Company training programs',
+  'early career': 'First 0–2 years of experience',
+  'new grad': 'Recent graduates',
+  'working student': 'Part-time student position',
+  'mid-level': 'Around 3–5 years of experience',
+  'sw': 'Short for software',
+  'hw': 'Short for hardware',
+  'sre': 'Site Reliability Engineering — keeping production systems reliable',
+  'bi': 'Business Intelligence — dashboards and reporting',
+  'r&d': 'Research & Development teams',
+  'embedded': 'Software that runs on devices / chips',
+  'firmware': 'Low-level software on hardware',
+  'sap': 'SAP enterprise systems (ERP)',
+  'llm': 'Large language models',
+  'nlp': 'Natural language processing',
+  'offensive': 'Offensive security / penetration testing',
+  'red team': 'Simulated attackers for security testing',
+  'it': 'Internal IT / system administration',
+  'systems': 'Systems engineering',
+  'asic': 'Custom chip design',
+  'fpga': 'Programmable hardware',
+  'vlsi': 'Chip design (very-large-scale integration)',
+  'rtl': 'Chip logic design in Verilog/VHDL',
+  'dft': 'Design for Test — testability in chip design',
+  'physical design': 'Chip layout and implementation',
+  'design verification': 'Verifying chip designs before manufacturing',
+  'soc': 'System on Chip',
+  'rf': 'Radio-frequency engineering',
+  'analog': 'Analog circuit design',
+  'board design': 'Printed circuit board design',
+  'modem': 'Cellular/wireless communication chips',
+  '5g': 'Cellular network technology',
+  'integration': 'Integrating components or systems',
+  'solutions': 'Customer-facing solutions roles',
+  'sr': 'Short for senior', 'sr.': 'Short for senior',
+  'staff': 'Staff-level (above senior)',
+  'principal': 'Principal-level (above senior)',
+  'head of': 'Department-head titles',
+  'vp': 'Vice President',
+  'architect': 'Architects (usually senior)',
+  'expert': 'Expert-level roles',
+  'experienced': 'Roles asking for experienced candidates',
+  'account': 'Account managers / sales',
+  'representative': 'Sales / customer representatives',
+  'technician': 'Technician roles',
+  'customer success': 'Customer support and success roles',
+  'procurement': 'Purchasing roles',
+  'tlv': 'Tel Aviv airport code',
+  'gush dan': 'Greater Tel Aviv area',
+  'sharon': 'Sharon region (Netanya–Herzliya–Kfar Saba)',
+  'shfela': 'Lowlands region (Rehovot–Lod–Ramla)',
+  'center': 'Central Israel',
+  'hybrid': 'Hybrid work arrangement',
+};
+
+function kwSuggestions(kind, query, chosen) {
+  const q = query.trim().toLowerCase();
+  if (!q) return [];
+  const starts = [], inside = [];
+  for (const w of KW_LIBRARY[kind]) {
+    if (chosen.includes(w)) continue;
+    const i = w.toLowerCase().indexOf(q);
+    if (i === 0 || (i > 0 && /[\s\-]/.test(w[i - 1]))) starts.push(w);   // start of the word / of a later word
+    else if (i > 0) inside.push(w);
+    else if (w.replace(/[\s\-]/g, '').toLowerCase().includes(q.replace(/[\s\-]/g, ''))) inside.push(w);  // "fullstack" finds "full stack"
+  }
+  if (!starts.length && !inside.length && q.length > 1) {
+    for (const w of KW_LIBRARY[kind]) if (!chosen.includes(w) && w.replace(/[\s\-]/g, '').toLowerCase().includes(q.replace(/[\s\-]/g, ''))) inside.push(w);
+  }
+  return [...starts, ...inside].slice(0, 8);
+}
+
 function escAttr(s) {
   return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
 }
@@ -617,8 +743,9 @@ async function loadKeywords() {
           `<span class="kw-chip">${escAttr(k)}<button title="Remove" data-kind="${kind}" data-kw="${escAttr(k)}">✕</button></span>`
         ).join('')}</div>
         <form class="kw-add" data-kind="${kind}">
-          <input type="text" placeholder="Add…" required>
+          <input type="text" placeholder="Search or add…" required autocomplete="off">
           <button type="submit">Add</button>
+          <div class="kw-sugg" style="display:none;"></div>
         </form>
       </div>`).join('');
   } catch (e) {
@@ -650,8 +777,26 @@ async function kwAction(fn) {
 }
 
 document.getElementById('kwBody').addEventListener('click', e => {
+  const sg = e.target.closest('.kw-sugg-item');
+  if (sg) {
+    kwAction(() => addKeyword(sg.dataset.kind, sg.dataset.word));
+    return;
+  }
   const b = e.target.closest('button[data-kw]');
   if (b) kwAction(() => deleteKeyword(b.dataset.kind, b.dataset.kw));
+});
+document.getElementById('kwBody').addEventListener('input', e => {
+  const form = e.target.closest('form.kw-add[data-kind]');
+  if (!form || e.target.type !== 'text') return;
+  const kind = form.dataset.kind, box = form.querySelector('.kw-sugg');
+  const list = kwSuggestions(kind, e.target.value, userKeywords[kind]);
+  box.innerHTML = list.map(w =>
+    `<div class="kw-sugg-item" data-kind="${kind}" data-word="${escAttr(w)}">${escAttr(w)}${KW_HINTS[w] ? `<span class="kw-sugg-hint">${escAttr(KW_HINTS[w])}</span>` : ''}</div>`
+  ).join('');
+  box.style.display = list.length ? 'block' : 'none';
+});
+document.addEventListener('click', e => {
+  if (!e.target.closest('.kw-add')) document.querySelectorAll('.kw-sugg').forEach(b => b.style.display = 'none');
 });
 async function saveExperience(value) {
   const resp = await supaFetch('/rest/v1/user_state?on_conflict=user_id', {
