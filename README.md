@@ -8,7 +8,7 @@ Monitors **90+ career pages** for job listings matching your keywords in Israel.
 - **Dual scraping strategy**: fast HTTP fetch for static sites, Selenium for JS-rendered pages
 - **Per-user keyword filtering**: the scraper stores every job that could match *any* user; each user's dashboard then filters the shared jobs by that user's own keywords (role / field / exclude / location)
 - **Israel location filter**: only shows jobs in Israeli locations
-- **Web dashboard** (`frontend/web/index.html`, deployed on Netlify): browse jobs, site status, edit your filters; sign-up on the login screen — see "Global dashboard" below
+- **Web dashboard** (`frontend/web/`, deployed on Netlify): browse jobs, site status, edit your filters; sign-up on the login screen — see "Global dashboard" below
 - **Duplicate detection**: link-based job IDs (falls back to title+location when a site's links don't discriminate between openings) so re-scans don't re-notify
 - **Shared Supabase backend**: this same codebase runs both locally (Task Scheduler) and in the cloud (GitHub Actions) — both write into the same `sites`/`jobs` tables, so the dashboard shows results from either
 
@@ -42,12 +42,12 @@ Right-click `setup_scheduler.bat` → **Run as Administrator** (runs every 60 mi
 
 ## Global dashboard (Netlify + Supabase Auth)
 
-`frontend/web/index.html` is a self-contained static page that talks to Supabase **directly from the browser** — no backend, so it deploys to Netlify's static hosting and works from any device (PC, phone, anywhere). It uses the public **anon key** (not the secret key `db.py` uses), gated by Supabase Auth (a real login) and Row Level Security policies — the anon key alone can't read anything without a valid login.
+The static page in `frontend/web/` (`index.html` markup, `css/styles.css`, and `js/*.js` scripts loaded in order) talks to Supabase **directly from the browser** — no backend, so it deploys to Netlify's static hosting and works from any device (PC, phone, anywhere). It uses the public **anon key** (not the secret key `db.py` uses), gated by Supabase Auth (a real login) and Row Level Security policies — the anon key alone can't read anything without a valid login.
 
 One-time setup:
 1. In the Supabase SQL editor, run the RLS policy SQL (enables login-gated read access to `jobs`/`sites`/`ui_state` — the scraper's secret key bypasses RLS entirely, so this doesn't affect scraping).
 2. Users create their own accounts from the dashboard's login screen (**Create account**). Email confirmation is currently off in Supabase (Authentication → Providers → Email → Confirm email), so accounts work immediately.
-3. Paste the anon key (Project Settings → API) into `SUPABASE_ANON_KEY` in `frontend/web/index.html`.
+3. Paste the anon key (Project Settings → API) into `SUPABASE_ANON_KEY` in `frontend/web/js/config.js`.
 4. Connect this repo to Netlify (`publish = "frontend/web"`, already set in `netlify.toml`, no build command) — auto-deploys on every push to `main`.
 
 ### Per-user filters
@@ -99,7 +99,9 @@ Edit `config.json`:
 | File | Purpose |
 |------|---------|
 | `backend/job_scraper.py` | Main scraper — scraping, filtering, job-ID assignment |
-| `frontend/web/index.html` | Global dashboard — static, talks to Supabase directly, deployed on Netlify |
+| `frontend/web/index.html` | Global dashboard markup — static, talks to Supabase directly, deployed on Netlify |
+| `frontend/web/css/styles.css` | Dashboard styles |
+| `frontend/web/js/` | Dashboard scripts (plain scripts, loaded in order): `config` (keys), `keyword-library` (keyword library + search), `state`, `auth`, `sites` (admin report), `jobs`, `keywords` (filter panel), `app` (wiring + boot) |
 | `netlify.toml` | Netlify deploy config (`publish = "frontend/web"`) |
 | `backend/db.py` | Supabase REST client (sites, jobs, search queries, keywords) |
 | `backend/schema.sql` | Multi-user tables + RLS policies (run once in Supabase) |

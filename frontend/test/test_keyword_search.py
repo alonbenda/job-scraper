@@ -1,8 +1,8 @@
 """
 Tests for the keyword library + search-as-you-type in the dashboard's "Filter keywords" panel.
 
-The code lives in frontend/web/index.html (no build step), so this test extracts the
-KW_LIBRARY / KW_HINTS / kwSuggestions block from the page and runs it with Node.
+The code lives in frontend/web/js/keyword-library.js (a plain browser script, no build step),
+so this test loads that file as-is and runs it with Node.
 Run with: python -m pytest frontend/test/test_keyword_search.py -v
 """
 
@@ -13,17 +13,14 @@ import subprocess
 
 import pytest
 
-HTML = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web", "index.html")
+LIBRARY_JS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web", "js", "keyword-library.js")
 KINDS = ["role", "field", "exclude", "location"]
 
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is required")
 
 
 def _extract_block():
-    src = open(HTML, encoding="utf-8").read()
-    start = src.index("const KW_LIBRARY")
-    end = src.index("function escAttr")
-    return src[start:end]
+    return open(LIBRARY_JS, encoding="utf-8").read()
 
 
 def _run(expr):
