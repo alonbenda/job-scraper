@@ -28,7 +28,8 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeout
 from urllib.parse import urlparse, parse_qsl, urlencode
 
-from api_fetchers import fetch_via_api, fetch_description, desc_ref_from_link
+from api_fetchers import (fetch_via_api, fetch_description, desc_ref_from_link,
+                          detect_api, needs_api_detection, no_api_marker)
 from job_store import get_store
 
 # ---------------------------------------------------------------------------
@@ -1454,9 +1455,44 @@ def run_scraper():
     max_workers = config.get("max_workers", 5)
     logger.info(f"🚀 Scraping {len(urls)} sites with {max_workers} parallel workers...")
 
+    # --- API auto-detection, in parallel with the scraping ---
+    # Sites with no API spec yet are probed on their own pool. Their scrape is queued
+    # last (other sites go first) and, when its turn comes, waits for the probe to
+    # finish, then uses the API if one was found.
+    detections = {}  # site name -> Future (done once the probe found an API or gave up)
+    detect_pool = None
+    pending_detect = [e for e in urls if needs_api_detection(e)]
+    if pending_detect:
+        logger.info(f"🔍 Looking for an API on {len(pending_detect)} new site(s)")
+        detect_pool = ThreadPoolExecutor(max_workers=config.get("detect_workers", 4))
+
+        def _detect_one(entry):
+            name = entry["name"]
+            try:
+                spec = detect_api(entry["url"], name)
+            except Exception as e:
+                # Network trouble: don't remember anything, try again next run
+                logger.warning(f"  [{name}] API detection failed: {e}")
+                return None
+            if spec:
+                logger.info(f"  [{name}] 🔌 API detected: {spec.get('type')}")
+            else:
+                logger.info(f"  [{name}] no API found, will scrape the page")
+            store.set_site_api(name, spec or no_api_marker())
+            return spec
+
+        detections = {e["name"]: detect_pool.submit(_detect_one, e) for e in pending_detect}
+        # sites being probed go last, so workers don't sit waiting while others could run
+        urls = [e for e in urls if e["name"] not in detections] + pending_detect
+
     def _scrape_one(url_entry):
         """Scrape a single site — runs in a thread."""
         try:
+            fut = detections.get(url_entry.get("name"))
+            if fut is not None:
+                spec = fut.result()  # blocks until the probe is done
+                if spec:
+                    url_entry = {**url_entry, "api": spec}
             jobs = scrape_site(url_entry, config)
             for j in jobs:
                 j["source_url"] = url_entry["url"]
@@ -1488,6 +1524,8 @@ def run_scraper():
         quit_all_drivers()
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
+        if detect_pool:
+            detect_pool.shutdown(wait=False, cancel_futures=True)
     # Completion order is random; a fixed order keeps cross-source dedup (below) picking
     # the same source every run.
     scrape_results.sort(key=lambda r: r["url_entry"].get("name", ""))

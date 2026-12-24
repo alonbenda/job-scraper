@@ -1473,3 +1473,138 @@ def test_apply_db_keywords_overlays_and_falls_back(monkeypatch):
         assert _js.apply_db_keywords(_cfg()) == _cfg()
     monkeypatch.setattr(_js.db, "is_configured", lambda: False)
     assert _js.apply_db_keywords(_cfg()) == _cfg()
+
+
+# ===========================================================================
+# API auto-detection
+# ===========================================================================
+
+def test_candidate_specs_find_greenhouse_lever_ashby():
+    from api_fetchers import _candidate_specs
+    html = ('<a href="https://boards.greenhouse.io/acme">x</a>'
+            '<a href="https://jobs.lever.co/beta">y</a>'
+            '<a href="https://jobs.ashbyhq.com/gamma">z</a>')
+    specs = _candidate_specs(html)
+    assert {"type": "greenhouse", "token": "acme"} in specs
+    assert {"type": "lever", "url": "https://jobs.lever.co/beta"} in specs
+    assert {"type": "ashby", "board": "gamma"} in specs
+
+
+def test_candidate_specs_greenhouse_embed_and_comeet():
+    from api_fetchers import _candidate_specs
+    html = ('<script src="https://boards.greenhouse.io/embed/job_board/js?for=delta"></script>'
+            '{"token":"ABCDEF0123456789ABCD","company-uid":"12.345"}')
+    specs = _candidate_specs(html)
+    assert {"type": "greenhouse", "token": "delta"} in specs
+    assert {"type": "comeet", "uid": "12.345", "token": "ABCDEF0123456789ABCD"} in specs
+
+
+def test_candidate_specs_none_for_plain_page():
+    from api_fetchers import _candidate_specs
+    assert _candidate_specs("<html><a href='/jobs'>Jobs</a></html>") == []
+
+
+def test_detect_api_returns_first_working_spec(monkeypatch):
+    import api_fetchers
+
+    class Page:
+        url = "https://acme.example/careers"
+        text = ('<a href="https://boards.greenhouse.io/bad">a</a>'
+                '<a href="https://jobs.lever.co/good">b</a>')
+        def raise_for_status(self): pass
+
+    monkeypatch.setattr(api_fetchers, "_request", lambda *a, **k: Page())
+
+    def fake_fetch(spec, name):
+        if spec["type"] == "greenhouse":
+            raise RuntimeError("404")
+        return []  # a live board with no openings still counts
+    monkeypatch.setattr(api_fetchers, "_fetch_from_spec", fake_fetch)
+    spec = api_fetchers.detect_api("https://acme.example/careers", "Acme")
+    assert spec == {"type": "lever", "url": "https://jobs.lever.co/good"}
+
+
+def test_detect_api_none_when_nothing_found(monkeypatch):
+    import api_fetchers
+
+    class Page:
+        url = "https://acme.example/careers"
+        text = "<html></html>"
+        def raise_for_status(self): pass
+
+    monkeypatch.setattr(api_fetchers, "_request", lambda *a, **k: Page())
+    assert api_fetchers.detect_api("https://acme.example/careers", "Acme") is None
+
+
+def test_needs_api_detection_rules(monkeypatch):
+    import api_fetchers
+    monkeypatch.setattr(api_fetchers, "_load_site_apis", lambda: {"Known": {"type": "csod"}})
+    need = api_fetchers.needs_api_detection
+    assert need({"name": "New", "url": "https://new.example/careers"})
+    assert not need({"name": "Known", "url": "https://known.example/careers"})
+    assert not need({"name": "Has", "url": "https://x.example", "api": {"type": "none"}})
+    assert not need({"name": "GH", "url": "https://job-boards.greenhouse.io/x"})
+    assert not need({"name": "Disc", "url": "https://d.example", "discovered": True})
+    assert not need({"name": "G", "url": "https://www.google.com/search?q=x&udm=8"})
+
+
+def test_fetch_via_api_none_marker_falls_back_to_url_handler(monkeypatch):
+    import api_fetchers
+    monkeypatch.setattr(api_fetchers, "_load_site_apis", lambda: {})
+    assert api_fetchers.fetch_via_api("https://example.com/careers", "E",
+                                      api_fetchers.no_api_marker()) is None
+
+
+def test_get_all_sites_includes_api_and_survives_missing_column(monkeypatch):
+    rows = [{"name": "A", "url": "https://a.example", "source": "manual",
+             "api": {"type": "greenhouse", "token": "a"}}]
+    monkeypatch.setattr(db.requests, "get", lambda *a, **k: _FakeResponse(rows))
+    assert db.get_all_sites()[0]["api"] == {"type": "greenhouse", "token": "a"}
+
+    calls = []
+    def get(url, headers=None, params=None, **k):
+        calls.append(params["select"])
+        if "api" in params["select"]:
+            return _FakeResponse({}, status_code=400)
+        return _FakeResponse([{"name": "A", "url": "https://a.example"}])
+    monkeypatch.setattr(db.requests, "get", get)
+    result = db.get_all_sites()
+    assert result and "api" not in result[0] and len(calls) == 2
+
+
+def test_run_scraper_waits_for_detection_then_uses_api(monkeypatch):
+    import job_scraper
+    seen = {}
+    spec = {"type": "greenhouse", "token": "new"}
+    saved = {}
+
+    class Store:
+        backend_name = "fake"
+        def get_all_sites(self):
+            return [{"name": "New", "url": "https://new.example/careers", "discovered": False},
+                    {"name": "Old", "url": "https://old.example/careers", "discovered": False}]
+        def get_search_queries(self): return []
+        def get_seen_job_ids(self): return set()
+        def set_site_api(self, name, api): saved[name] = api
+        def update_site_status(self, *a, **k): return None
+        def save_new_jobs(self, jobs): pass
+        def update_last_seen(self, ids): pass
+        def rename_job_ids(self, m): pass
+        def delete_stale_jobs(self, keep): pass
+
+    def fake_scrape(entry, config):
+        seen[entry["name"]] = entry.get("api")
+        return []
+
+    monkeypatch.setattr(job_scraper, "get_store", lambda c: Store())
+    monkeypatch.setattr(job_scraper, "apply_db_keywords", lambda c: {"max_workers": 2})
+    monkeypatch.setattr(job_scraper, "needs_api_detection", lambda e: e["name"] == "New")
+    monkeypatch.setattr(job_scraper, "detect_api", lambda url, name: spec)
+    monkeypatch.setattr(job_scraper, "scrape_site", fake_scrape)
+    monkeypatch.setattr(job_scraper, "quit_all_drivers", lambda: None)
+    try:
+        job_scraper.run_scraper()
+    except Exception:
+        pass  # later stages (reporting) aren't under test
+    assert seen["New"] == spec and seen["Old"] is None
+    assert saved["New"] == spec

@@ -125,3 +125,9 @@ language sql stable as $$
     order by h.first_seen desc), '[]'::jsonb)
   from hits h
 $$;
+
+-- 5) API spec per site, filled automatically by the scraper (api_fetchers.detect_api).
+--    A real spec (e.g. {"type":"greenhouse","token":"acme"}) makes the site use its ATS
+--    API; {"type":"none"} means detection ran and found nothing. Set it to NULL to
+--    force a new detection on the next run, or write a spec by hand to override.
+alter table sites add column if not exists api jsonb;

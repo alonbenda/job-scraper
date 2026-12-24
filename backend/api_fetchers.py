@@ -790,6 +790,24 @@ def _fetch_from_spec(spec, site_name):
     return None
 
 
+def _workable_spec(account):
+    return {"type": "json", "url": f"https://apply.workable.com/api/v3/accounts/{account}/jobs",
+            "method": "POST", "body": {"query": "", "location": [], "department": [],
+                                       "worktype": [], "remote": []},
+            "list": "results", "title": "title",
+            "link_template": "https://apply.workable.com/" + account + "/j/{shortcode}/",
+            "location": ["location.city", "location.country"], "date": "published",
+            "id": "shortcode"}
+
+
+def _smartrecruiters_spec(company):
+    return {"type": "json", "url": f"https://api.smartrecruiters.com/v1/companies/{company}/postings",
+            "list": "content", "title": "name",
+            "link_template": "https://jobs.smartrecruiters.com/" + company + "/{id}",
+            "location": ["location.city", "location.country"], "date": "releasedDate",
+            "id": "id", "paginate": {"param": "offset", "total": "totalFound"}}
+
+
 # ---------------------------------------------------------------------------
 # Dispatch
 # ---------------------------------------------------------------------------
@@ -832,7 +850,10 @@ def fetch_via_api(url: str, site_name: str, api: dict | None = None) -> list[dic
     failed. The spec comes from `api` or site_apis.json (looked up by site
     name); without one the handler is picked from the URL.
     """
-    api = api or _load_site_apis().get(site_name)
+    if api and api.get("type") == NO_API:
+        api = None  # auto-detection already ran and found nothing: use the URL / scraping
+    else:
+        api = api or _load_site_apis().get(site_name)
     if api:
         handler = lambda u, n: _fetch_from_spec(api, n)  # noqa: E731
         label = f"{api.get('type')}-spec"
@@ -854,3 +875,86 @@ def fetch_via_api(url: str, site_name: str, api: dict | None = None) -> list[dic
     if jobs is not None:
         logger.info(f"  [{site_name}] API ({label}): {len(jobs)} jobs")
     return jobs
+
+
+# ---------------------------------------------------------------------------
+# Auto-detection of a site's ATS API
+# ---------------------------------------------------------------------------
+
+NO_API = "none"  # marker spec {"type": "none"}: detection ran, nothing was found
+
+_NOT_COMPANY = {"embed", "v1", "boards", "api", "jobs", "careers", "static", "assets", "js", "css"}
+
+
+def no_api_marker() -> dict:
+    return {"type": NO_API, "checked": datetime.now(timezone.utc).strftime("%Y-%m-%d")}
+
+
+def needs_api_detection(entry: dict) -> bool:
+    """True for a site with no API spec yet: nothing stored, nothing in site_apis.json,
+    and the URL itself isn't one auto-dispatch already recognises."""
+    url = entry.get("url", "")
+    if entry.get("api") or entry.get("discovered"):
+        return False
+    if entry.get("name") in _load_site_apis() or _handler_for(url) is not None:
+        return False
+    return url.startswith("http") and "google.com/search" not in url
+
+
+def _candidate_specs(text: str) -> list[dict]:
+    """ATS specs suggested by links / embeds / config blobs found in a page's HTML."""
+    specs, seen = [], set()
+
+    def add(key, spec):
+        if key not in seen:
+            seen.add(key)
+            specs.append(spec)
+
+    def good(name):
+        return name and name.lower() not in _NOT_COMPANY
+
+    for m in re.finditer(r"greenhouse\.io/(?:embed/job_board(?:/js)?\?for=|v1/boards/)?([\w-]+)", text):
+        if good(m.group(1)):
+            add(("gh", m.group(1)), {"type": "greenhouse", "token": m.group(1)})
+    for m in re.finditer(r"greenhouse\.io/embed/job_board[^\"'\s]*?[?&]for=([\w-]+)", text):
+        add(("gh", m.group(1)), {"type": "greenhouse", "token": m.group(1)})
+    for m in re.finditer(r"(jobs(?:\.eu)?\.lever\.co)/([\w-]+)", text):
+        if good(m.group(2)):
+            add(("lever", m.group(2)), {"type": "lever", "url": f"https://{m.group(1)}/{m.group(2)}"})
+    for m in re.finditer(r"jobs\.ashbyhq\.com/([\w.%-]+)", text):
+        if good(m.group(1)):
+            add(("ashby", m.group(1)), {"type": "ashby", "board": m.group(1)})
+    for m in re.finditer(r"apply\.workable\.com/(?:api/v\d/accounts/)?([\w-]+)", text):
+        if good(m.group(1)):
+            add(("workable", m.group(1)), _workable_spec(m.group(1)))
+    for m in re.finditer(r"(?:jobs|careers)\.smartrecruiters\.com/([\w-]+)", text):
+        if good(m.group(1)):
+            add(("sr", m.group(1)), _smartrecruiters_spec(m.group(1)))
+    # Comeet's widget config: "token":"<hex>" next to "company-uid":"<id>"
+    uid = re.search(r"company-uid[\"']?\s*[:=]\s*[\"']([\w.]+)", text) or \
+        re.search(r"comeet\.com/jobs/[\w-]+/([\w.]+)", text)
+    token = re.search(r"[\"']token[\"']\s*:\s*[\"']([0-9A-Fa-f]{16,})[\"']", text)
+    if uid and token:
+        add(("comeet", uid.group(1)), {"type": "comeet", "uid": uid.group(1), "token": token.group(1)})
+    return specs
+
+
+def detect_api(url: str, site_name: str) -> dict | None:
+    """
+    Look for an ATS API behind a company's careers page. Loads the page, spots
+    known ATS fingerprints in its HTML, and returns the first spec whose API
+    really answers with a job list (an empty list counts: it's a live board).
+    None when nothing was found; raises only on network trouble reaching the page.
+    """
+    r = _request("GET", url, headers={**_HEADERS, "Accept": "text/html,*/*"},
+                 timeout=_TIMEOUT, allow_redirects=True)
+    r.raise_for_status()
+    for spec in _candidate_specs(r.url + "\n" + r.text):
+        try:
+            jobs = _fetch_from_spec(spec, site_name)
+        except Exception as e:
+            logger.debug(f"  [{site_name}] API candidate {spec.get('type')} rejected: {e}")
+            continue
+        if jobs is not None:
+            return spec
+    return None

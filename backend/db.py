@@ -44,21 +44,40 @@ def is_configured() -> bool:
 def get_all_sites() -> list[dict]:
     """Fetch all sites from the database."""
     try:
-        resp = requests.get(
-            f"{SUPABASE_URL}/rest/v1/sites",
-            headers=_headers(),
-            params={"select": "name,url,source", "order": "name.asc", "limit": 1000},
-        )
+        params = {"select": "name,url,source,api", "order": "name.asc", "limit": 1000}
+        resp = requests.get(f"{SUPABASE_URL}/rest/v1/sites", headers=_headers(), params=params)
+        if not resp.ok:
+            # the `api` column isn't there yet (schema.sql not applied): read without it
+            params["select"] = "name,url,source"
+            resp = requests.get(f"{SUPABASE_URL}/rest/v1/sites", headers=_headers(), params=params)
         resp.raise_for_status()
         rows = resp.json()
         # Convert to the format expected by scrape_site: [{"url": ..., "name": ..., "discovered": ...}]
-        return [
-            {"url": r["url"], "name": r["name"], "discovered": r.get("source") == "discovered"}
-            for r in rows
-        ]
+        sites = []
+        for r in rows:
+            site = {"url": r["url"], "name": r["name"], "discovered": r.get("source") == "discovered"}
+            if r.get("api"):
+                site["api"] = r["api"]
+            sites.append(site)
+        return sites
     except Exception as e:
         logger.error(f"DB: Failed to fetch sites: {e}")
         return []
+
+
+def set_site_api(name: str, api: dict):
+    """Store the API spec found for a site (or the "none" marker). Non-critical."""
+    try:
+        resp = requests.patch(
+            f"{SUPABASE_URL}/rest/v1/sites",
+            headers=_headers(),
+            params={"name": f"eq.{name}"},
+            json={"api": api},
+        )
+        if not resp.ok:
+            logger.warning(f"DB: could not save API spec for {name}: {resp.status_code}")
+    except Exception as e:
+        logger.warning(f"DB: could not save API spec for {name}: {e}")
 
 
 def add_discovered_site(name: str, url: str):

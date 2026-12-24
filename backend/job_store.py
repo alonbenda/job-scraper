@@ -37,6 +37,10 @@ class JobStore(ABC):
         """Persist a site found via general Google search."""
 
     @abstractmethod
+    def set_site_api(self, name: str, api: dict):
+        """Remember the API spec auto-detected for a site (or the {"type": "none"} marker)."""
+
+    @abstractmethod
     def get_search_queries(self) -> list[dict]:
         """Return [{"name":..., "query":...}, ...]."""
 
@@ -76,6 +80,9 @@ class SupabaseJobStore(JobStore):
 
     def add_discovered_site(self, name, url):
         db.add_discovered_site(name, url)
+
+    def set_site_api(self, name, api):
+        db.set_site_api(name, api)
 
     def get_search_queries(self):
         return db.get_search_queries()
@@ -123,6 +130,12 @@ class LocalFileJobStore(JobStore):
         self._config.setdefault("urls", []).append(
             {"url": url, "name": name, "source": "discovered"}
         )
+        self._save_config()
+
+    def set_site_api(self, name, api):
+        for u in self._config.get("urls", []):
+            if u.get("name") == name:
+                u["api"] = api
         self._save_config()
 
     def get_search_queries(self):
