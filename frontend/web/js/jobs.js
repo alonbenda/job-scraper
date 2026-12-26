@@ -40,22 +40,23 @@ function renderJobs() {
     const catLabel = LEVEL_LABELS[cat];
     const years = j.min_years == null ? '' :
       `<span class="yrs" title="Years of experience in the description">${j.max_years != null && j.max_years !== j.min_years ? `${j.min_years}-${j.max_years}` : `${j.min_years}+`} yrs</span>`;
-    const roles = (j.matched_roles || []).map(k => `<span class="kw">${k}</span>`).join('');
-    const fields = (j.matched_fields || []).map(k => `<span class="kw field">${k}</span>`).join('');
+    const roles = (j.matched_roles || []).map(k => `<span class="kw">${esc(k)}</span>`).join('');
+    const fields = (j.matched_fields || []).map(k => `<span class="kw field">${esc(k)}</span>`).join('');
     const visited = !!j.clicked_at;
-    const link = j.link
-      ? `<a class="apply ${visited ? 'visited' : ''}" href="${j.link}" target="_blank" rel="noopener" data-job-id="${j.id}">${visited ? '✓ Visited' : 'Apply →'}</a>`
+    const href = safeUrl(j.link);
+    const link = href
+      ? `<a class="apply ${visited ? 'visited' : ''}" href="${href}" target="_blank" rel="noopener noreferrer" data-job-id="${esc(j.id)}">${visited ? '✓ Visited' : 'Apply →'}</a>`
       : 'N/A';
     const showNewCo = isAdmin && j.new_company;
     const rowClasses = [isNew(j) ? 'new-row' : '', showNewCo ? 'new-company-row' : ''].filter(Boolean).join(' ');
     const rowTitle = showNewCo ?'title="New company — not one of the directly-scraped sites"' : '';
     return `
       <tr class="${rowClasses}" ${rowTitle}>
-        <td data-label="Title">${isNew(j) ? '<span class="new-badge">NEW</span>' : ''}${j.title}</td>
-        <td data-label="Company"><span class="cat-badge ${cat}">${catLabel}</span>${showNewCo ? '🆕 ' : ''}${j.company || ''}</td>
-        <td data-label="Posted">${j.posted_date || '—'}</td>
+        <td data-label="Title">${isNew(j) ? '<span class="new-badge">NEW</span>' : ''}${esc(j.title)}</td>
+        <td data-label="Company"><span class="cat-badge ${cat}">${catLabel}</span>${showNewCo ? '🆕 ' : ''}${esc(j.company)}</td>
+        <td data-label="Posted">${esc(j.posted_date) || '—'}</td>
         <td data-label="Keywords">${years}${roles}${fields}</td>
-        <td data-label="Link">${link}<button class="dismiss" data-job-id="${j.id}" title="Remove this job from the dashboard">✕</button></td>
+        <td data-label="Link">${link}<button class="dismiss" data-job-id="${esc(j.id)}" title="Remove this job from the dashboard">✕</button></td>
       </tr>`;
   }).join('');
   body.querySelectorAll('a.apply[data-job-id]').forEach(el => {

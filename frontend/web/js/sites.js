@@ -9,10 +9,10 @@ function renderDrops() {
     ? drops.map(s => {
         const pct = s.drop_baseline ? Math.round((1 - s.job_count / s.drop_baseline) * 100) : null;
         return `<div class="drop-row">
-          <span class="name">${s.name}</span>
-          <span class="nums">${s.job_count} jobs · typically ~${s.drop_baseline}${pct !== null ? ` (−${pct}%)` : ''}</span>
+          <span class="name">${esc(s.name)}</span>
+          <span class="nums">${esc(s.job_count)} jobs · typically ~${esc(s.drop_baseline)}${pct !== null ? ` (−${pct}%)` : ''}</span>
           <span class="since">since ${new Date(s.drop_since).toLocaleDateString()}</span>
-          <a href="${s.url}" target="_blank" rel="noopener">Open site →</a>
+          ${safeUrl(s.url) ? `<a href="${safeUrl(s.url)}" target="_blank" rel="noopener noreferrer">Open site →</a>` : ''}
         </div>`;
       }).join('')
     : '<em style="font-size:12px;color:var(--muted);">No sites with a sharp drop 🎉</em>';
@@ -48,7 +48,7 @@ function toggleSiteList(kind) {
 
   listEl.dataset.kind = kind;
   listEl.innerHTML = filtered.length
-    ? filtered.map(s => `<span class="${s.source === 'discovered' ? 'discovered-tag' : ''}">${s.name}</span>`).join('')
+    ? filtered.map(s => `<span class="${s.source === 'discovered' ? 'discovered-tag' : ''}">${esc(s.name)}</span>`).join('')
     : '<em>None</em>';
   listEl.classList.add('open');
 }

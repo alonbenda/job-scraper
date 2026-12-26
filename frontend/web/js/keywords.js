@@ -7,9 +7,7 @@ const KW_GROUPS = [
   ['location', 'Locations', 'Job location must contain one of these'],
 ];
 
-function escAttr(s) {
-  return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
-}
+const escAttr = esc;   // kept as an alias; esc() lives in escape.js
 
 async function fetchOwnKeywords() {
   const uid = currentUserId();
