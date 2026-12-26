@@ -98,7 +98,16 @@ Edit `config.json`:
 ## Files
 | File | Purpose |
 |------|---------|
-| `backend/job_scraper.py` | Main scraper — scraping, filtering, job-ID assignment |
+| `backend/job_scraper.py` | Entry point — `run_scraper()` orchestration, setup wizard, CLI |
+| `backend/settings.py` | Paths, tunables, logging setup, `config.json` / DB keyword helpers |
+| `backend/browser.py` | Selenium driver pool (one Chrome per worker thread) and page-wait helper |
+| `backend/html_extraction.py` | Static page fetch and extracting jobs from HTML |
+| `backend/site_scrapers.py` | Per-site scraping strategies behind `scrape_site()` |
+| `backend/site_discovery.py` | Finding new career sites via Google search |
+| `backend/matching.py` | Keyword / location matching, job-link sanity, cross-source dedupe |
+| `backend/classification.py` | Experience level (student / junior / mid / senior) |
+| `backend/job_ids.py` | Link canonicalization and stable job IDs |
+| `backend/descriptions.py` | Fetching a job's description text |
 | `frontend/web/index.html` | Global dashboard markup — static, talks to Supabase directly, deployed on Netlify |
 | `frontend/web/css/styles.css` | Dashboard styles |
 | `frontend/web/js/` | Dashboard scripts (plain scripts, loaded in order): `config` (keys), `keyword-library` (keyword library + search), `state`, `auth`, `sites` (admin report), `jobs`, `keywords` (filter panel), `app` (wiring + boot) |
@@ -109,7 +118,7 @@ Edit `config.json`:
 | `setup_scheduler.bat` | Windows scheduler setup |
 | `scripts/run_scraper.bat` | Manual local launcher |
 | `requirements.txt` | Python dependencies |
-| `backend/test/tests.py` | Backend unit tests (`pytest backend/test/tests.py`) |
+| `backend/test/` | Backend unit tests, one file per area (`pytest backend/test`) |
 | `frontend/test/test_keyword_search.py` | Tests for the keyword library and search-as-you-type (needs Node.js) |
 | `seen_jobs.json` | Auto-generated: tracks seen jobs (local-file fallback mode only) |
 | `scraper.log` | Auto-generated: log file |

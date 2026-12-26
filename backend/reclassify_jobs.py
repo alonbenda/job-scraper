@@ -28,7 +28,10 @@ import time
 from collections import defaultdict
 
 import db
-import job_scraper as js
+from classification import classify_job
+from descriptions import fetch_job_description
+from matching import looks_like_job_link
+from settings import DESC_FETCH_DELAY, load_config
 from api_fetchers import fetch_via_api
 
 logging.basicConfig(level=logging.WARNING)
@@ -68,7 +71,7 @@ def main():
     if not db.is_configured():
         raise SystemExit("Supabase isn't configured (SUPABASE_URL / SUPABASE_KEY) — nothing to reclassify.")
 
-    config = js.load_config()
+    config = load_config()
     sites_by_name = {s["name"]: s for s in db.get_all_sites()}
 
     rows = db.get_jobs_to_reclassify(include_checked=args.all)
@@ -85,16 +88,16 @@ def main():
         for r in jobs:
             title = r.get("title", "")
             api_job = api_jobs.get(r.get("link", "")) or api_jobs.get(_norm(title))
-            if not api_job and not js._looks_like_job_link(r.get("link", "")):
+            if not api_job and not looks_like_job_link(r.get("link", "")):
                 plan.append((r, None, "link doesn't look like a job page — left as it is"))
                 continue
-            desc = js.fetch_job_description(api_job or {"link": r.get("link", "")}, config)
+            desc = fetch_job_description(api_job or {"link": r.get("link", "")}, config)
             if not (api_job and api_job.get("description")):
-                time.sleep(random.uniform(*js.DESC_FETCH_DELAY))  # a network fetch was made — be polite
+                time.sleep(random.uniform(*DESC_FETCH_DELAY))  # a network fetch was made — be polite
             if not desc.strip():
                 plan.append((r, None, "no readable description — left as it is"))
                 continue
-            info = js.classify_job(title, desc)
+            info = classify_job(title, desc)
             fields = {"level": info["level"], "min_years": info["min_years"], "max_years": info["max_years"]}
             if r.get("category") == "rejected":
                 fields.update({"category": "desc", "dismissed": False})
